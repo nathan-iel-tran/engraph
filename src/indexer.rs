@@ -331,40 +331,6 @@ pub fn index_file(
     vault_path: &Path,
     config: &Config,
 ) -> Result<IndexFileResult> {
-    if let Some(record) = store.get_file(rel_path)?
-        && record.content_hash == content_hash
-    {
-        return Ok(IndexFileResult {
-            file_id: record.id,
-            total_chunks: store.get_vector_ids_for_file(record.id)?.len(),
-            docid: record.docid.unwrap_or_else(|| generate_docid(rel_path)),
-        });
-    }
-
-    index_file_unconditional(
-        rel_path,
-        content,
-        content_hash,
-        store,
-        embedder,
-        vault_path,
-        config,
-    )
-}
-
-/// Chunk, embed and store a file even when its content hash is unchanged.
-///
-/// Used by bulk indexing, where a rebuild or dimension migration has already
-/// cleared the vectors and chunks of files whose hashes still match.
-fn index_file_unconditional(
-    rel_path: &str,
-    content: &str,
-    content_hash: &str,
-    store: &Store,
-    embedder: &mut impl EmbedModel,
-    vault_path: &Path,
-    config: &Config,
-) -> Result<IndexFileResult> {
     let max_tokens = 512;
     let overlap_tokens = 50;
 
@@ -669,8 +635,7 @@ fn run_index_inner(
     store.conn().execute_batch("BEGIN DEFERRED")?;
     for (rel_str, content, hash) in &file_contents {
         pb.set_message(rel_str.clone());
-        let result =
-            index_file_unconditional(rel_str, content, hash, store, embedder, vault_path, config)?;
+        let result = index_file(rel_str, content, hash, store, embedder, vault_path, config)?;
         total_chunks += result.total_chunks;
         indexed_rel_paths.push(rel_str.clone());
         pb.inc(1);
@@ -1195,105 +1160,131 @@ mod tests {
         assert_eq!(mentions[0].0, person);
     }
 
-    struct CountingEmbedder {
-        inner: crate::llm::MockLlm,
-        embedded_texts: usize,
+    type Snapshot = (
+        String,
+        usize,
+        Vec<Vec<f32>>,
+        Vec<String>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    );
+
+    fn snapshot(store: &Store, rel: &str) -> Snapshot {
+        let record = store.get_file(rel).unwrap().unwrap();
+        let chunks = store.get_chunks_by_file(record.id).unwrap().len();
+        let vectors = store.get_chunk_vectors_for_file(record.id).unwrap();
+        (
+            record.content_hash,
+            chunks,
+            vectors,
+            record.tags,
+            record.note_date,
+            record.created_by,
+            record.docid,
+        )
     }
 
-    impl EmbedModel for CountingEmbedder {
-        fn embed_batch(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-            self.embedded_texts += texts.len();
-            self.inner.embed_batch(texts)
-        }
-
-        fn token_count(&self, text: &str) -> usize {
-            self.inner.token_count(text)
-        }
-
-        fn dim(&self) -> usize {
-            self.inner.dim()
-        }
-    }
-
-    #[test]
-    fn test_index_file_skips_unchanged_content() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        let content = "# Note\nSome synthetic content for the unchanged-file test.";
-        write_file(root, "note.md", content);
-
-        let store = Store::open_memory().unwrap();
-        let config = Config::default();
-        let mut embedder = CountingEmbedder {
-            inner: crate::llm::MockLlm::new(256),
-            embedded_texts: 0,
-        };
-
-        let first = index_file(
-            "note.md",
-            content,
-            "hash-a",
-            &store,
-            &mut embedder,
-            root,
-            &config,
-        )
-        .unwrap();
-        let embedded_after_first = embedder.embedded_texts;
-        assert!(embedded_after_first > 0);
-
-        write_file(root, "note.md", content);
-        let second = index_file(
-            "note.md",
-            content,
-            "hash-a",
-            &store,
-            &mut embedder,
-            root,
-            &config,
-        )
-        .unwrap();
-
-        assert_eq!(embedder.embedded_texts, embedded_after_first);
-        assert_eq!(second.file_id, first.file_id);
-        assert_eq!(second.total_chunks, first.total_chunks);
-        assert_eq!(second.docid, first.docid);
-
-        let changed = "# Note\nDifferent synthetic content.";
-        index_file(
-            "note.md",
-            changed,
-            "hash-b",
-            &store,
-            &mut embedder,
-            root,
-            &config,
-        )
-        .unwrap();
-        assert!(embedder.embedded_texts > embedded_after_first);
-    }
-
-    #[test]
-    fn test_rebuild_restores_vectors_for_unchanged_files() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        write_file(
-            root,
-            "note.md",
-            "# Note\nSynthetic content for the rebuild test.",
-        );
-
-        let store = Store::open_memory().unwrap();
-        let config = Config::default();
+    fn index_from_disk(store: &Store, root: &Path, rel: &str) {
+        let full = root.join(rel);
+        let content = std::fs::read_to_string(&full).unwrap();
+        let hash = compute_file_hash(&full).unwrap();
         let mut embedder = crate::llm::MockLlm::new(256);
-        let query = embedder.embed_one("query").unwrap();
+        index_file(
+            rel,
+            &content,
+            &hash,
+            store,
+            &mut embedder,
+            root,
+            &Config::default(),
+        )
+        .unwrap();
+    }
 
-        run_index_shared(root, &config, &store, &mut embedder, false, None).unwrap();
-        let before = store.search_vec(&query, 10, &Default::default()).unwrap();
-        assert!(!before.is_empty());
+    const WRITER_NOTE: &str = "---\ndate: 2026-03-25\ncreated_by: agent-a\ntags:\n  - rust\n---\n\n# Note\nSynthetic content for the writer round-trip tests.";
 
-        run_index_shared(root, &config, &store, &mut embedder, true, None).unwrap();
-        let after = store.search_vec(&query, 10, &Default::default()).unwrap();
-        assert_eq!(after.len(), before.len());
+    fn assert_reindex_matches_fresh(root: &Path, store: &Store, rel: &str) {
+        index_from_disk(store, root, rel);
+        let fresh = Store::open_memory().unwrap();
+        index_from_disk(&fresh, root, rel);
+        assert_eq!(snapshot(store, rel), snapshot(&fresh, rel));
+    }
+
+    fn indexed_writer_note(root: &Path) -> Store {
+        write_file(root, "Notes/note.md", WRITER_NOTE);
+        let store = Store::open_memory().unwrap();
+        index_from_disk(&store, root, "Notes/note.md");
+        store
+    }
+
+    #[test]
+    fn test_reindex_after_move_note_matches_fresh_index() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let store = indexed_writer_note(root);
+
+        crate::writer::move_note("Notes/note.md", "Projects", &store, root).unwrap();
+
+        assert_reindex_matches_fresh(root, &store, "Projects/note.md");
+    }
+
+    #[test]
+    fn test_reindex_after_soft_delete_matches_fresh_index() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let store = indexed_writer_note(root);
+
+        crate::writer::delete_note(
+            &store,
+            root,
+            "Notes/note.md",
+            crate::writer::DeleteMode::Soft,
+            "Archive",
+        )
+        .unwrap();
+
+        assert_reindex_matches_fresh(root, &store, "Archive/note.md");
+    }
+
+    #[test]
+    fn test_reindex_after_update_metadata_matches_fresh_index() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let store = indexed_writer_note(root);
+
+        crate::writer::update_metadata(
+            crate::writer::UpdateMetadataInput {
+                file: "Notes/note.md".to_string(),
+                tags: Some(vec!["rust".to_string(), "extra".to_string()]),
+                aliases: None,
+                modified_by: "agent-b".to_string(),
+            },
+            &store,
+            root,
+        )
+        .unwrap();
+
+        assert_reindex_matches_fresh(root, &store, "Notes/note.md");
+    }
+
+    #[test]
+    fn test_reindex_after_edit_frontmatter_matches_fresh_index() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let store = indexed_writer_note(root);
+
+        crate::writer::edit_frontmatter(
+            &store,
+            root,
+            &crate::writer::EditFrontmatterInput {
+                file: "Notes/note.md".to_string(),
+                operations: vec![crate::writer::FrontmatterOp::AddTag("extra".to_string())],
+                modified_by: "agent-b".to_string(),
+            },
+        )
+        .unwrap();
+
+        assert_reindex_matches_fresh(root, &store, "Notes/note.md");
     }
 }

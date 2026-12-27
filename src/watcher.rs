@@ -15,7 +15,7 @@ use crate::llm::EmbedModel;
 use crate::placement;
 use crate::profile::VaultProfile;
 use crate::serve::RecentWrites;
-use crate::store::Store;
+use crate::store::{FileRecord, Store};
 
 /// Start the file watcher and consumer. Returns a thread handle for the producer
 /// and a shutdown sender. On startup, runs a reconciliation index to catch any
@@ -293,6 +293,71 @@ async fn is_recent_write(recent_writes: &RecentWrites, path: &Path) -> bool {
     false
 }
 
+struct IndexStamp {
+    record: FileRecord,
+    vector_ids: Vec<u64>,
+}
+
+/// File records and chunk vector ids exactly as `index_file` left them after a watcher-driven index.
+type IndexStamps = HashMap<String, IndexStamp>;
+
+fn record_stamp(store: &Store, stamps: &mut IndexStamps, rel: &str) {
+    let Ok(Some(record)) = store.get_file(rel) else {
+        stamps.remove(rel);
+        return;
+    };
+    let Ok(vector_ids) = store.get_vector_ids_for_file(record.id) else {
+        stamps.remove(rel);
+        return;
+    };
+    stamps.insert(rel.to_string(), IndexStamp { record, vector_ids });
+}
+
+fn disk_mtime(path: &Path) -> Option<i64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let secs = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some(secs as i64)
+}
+
+/// Decide whether a Changed event can skip re-indexing.
+///
+/// Hash equality alone is not enough: writer paths (move, soft delete,
+/// metadata edits) leave records whose hash matches the disk but whose chunks,
+/// note date or tags were not rebuilt. So the skip applies only when the stored
+/// record is field-for-field the one this watcher's own `index_file` call
+/// produced and still owns the same chunk vectors; any later write replaces the
+/// record or its chunks and defeats the match (file ids can be reused and
+/// `indexed_at` has one-second resolution, so the record alone is not proof).
+/// On a skip the stored mtime is refreshed so writer mtime-conflict checks hold.
+/// Returns the file id when the event is skipped.
+fn skip_unchanged(
+    store: &Store,
+    stamps: &mut IndexStamps,
+    rel: &str,
+    path: &Path,
+    disk_hash: &str,
+) -> Option<i64> {
+    let stamp = stamps.get(rel)?;
+    let record = store.get_file(rel).ok().flatten()?;
+    if record.content_hash != disk_hash || record != stamp.record {
+        return None;
+    }
+    let vector_ids = store.get_vector_ids_for_file(record.id).ok()?;
+    if vector_ids != stamp.vector_ids {
+        return None;
+    }
+    if let Some(mtime) = disk_mtime(path)
+        && mtime != record.mtime
+    {
+        store.update_file_mtime(rel, mtime).ok()?;
+        record_stamp(store, stamps, rel);
+    }
+    Some(record.id)
+}
+
 /// Consumer async task that processes batches of watch events.
 ///
 /// Two-pass processing:
@@ -308,6 +373,7 @@ pub async fn run_consumer(
     recent_writes: RecentWrites,
 ) {
     tracing::info!("Watcher consumer started");
+    let mut stamps: IndexStamps = HashMap::new();
 
     while let Some(mut events) = rx.recv().await {
         tracing::info!(count = events.len(), "processing event batch");
@@ -354,6 +420,13 @@ pub async fn run_consumer(
                     };
 
                     let store_guard = store.lock().await;
+                    if let Some(file_id) =
+                        skip_unchanged(&store_guard, &mut stamps, &rel, path, &content_hash)
+                    {
+                        tracing::debug!(path = %rel, "content unchanged since last watcher index, skipping");
+                        affected_file_ids.push(file_id);
+                        continue;
+                    }
                     // Check if file is new (not yet in store) before indexing
                     let is_new_file = store_guard.get_file(&rel).ok().flatten().is_none();
 
@@ -375,6 +448,7 @@ pub async fn run_consumer(
                                 "indexed changed file"
                             );
                             affected_file_ids.push(result.file_id);
+                            record_stamp(&store_guard, &mut stamps, &rel);
 
                             // Adjust folder centroid for newly added files
                             if is_new_file
@@ -424,6 +498,7 @@ pub async fn run_consumer(
                         .to_string_lossy()
                         .to_string();
 
+                    stamps.remove(&rel);
                     let store_guard = store.lock().await;
 
                     // Capture mean vector BEFORE removal for centroid adjustment
@@ -485,6 +560,9 @@ pub async fn run_consumer(
                         .unwrap_or(to)
                         .to_string_lossy()
                         .to_string();
+
+                    stamps.remove(&old_rel);
+                    stamps.remove(&new_rel);
 
                     // Phase 1: Store operations under lock
                     let needs_frontmatter_strip = {
@@ -684,4 +762,272 @@ pub async fn run_consumer(
     }
 
     tracing::info!("Watcher consumer shutting down (channel closed)");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::MockLlm;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+
+    struct CountingEmbedder {
+        inner: MockLlm,
+        embedded: Arc<AtomicUsize>,
+    }
+
+    impl EmbedModel for CountingEmbedder {
+        fn embed_batch(&mut self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
+            self.embedded.fetch_add(texts.len(), Ordering::SeqCst);
+            self.inner.embed_batch(texts)
+        }
+
+        fn token_count(&self, text: &str) -> usize {
+            self.inner.token_count(text)
+        }
+
+        fn dim(&self) -> usize {
+            self.inner.dim()
+        }
+    }
+
+    const NOTE: &str = "---\ndate: 2026-03-25\ncreated_by: agent-a\ntags:\n  - rust\n---\n\n# Note\nSynthetic content for the watcher skip tests.";
+    const UNDATED_NOTE: &str = "---\ncreated_by: agent-a\ntags:\n  - rust\n---\n\n# Note\nSynthetic content for the watcher skip tests.";
+
+    struct Harness {
+        _tmp: TempDir,
+        root: PathBuf,
+        store: Arc<Mutex<Store>>,
+        embedded: Arc<AtomicUsize>,
+        consumer: Option<tokio::task::JoinHandle<()>>,
+        tx: Option<mpsc::Sender<Vec<WatchEvent>>>,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().to_path_buf();
+            let embedded = Arc::new(AtomicUsize::new(0));
+            let embedder: Box<dyn EmbedModel + Send> = Box::new(CountingEmbedder {
+                inner: MockLlm::new(256),
+                embedded: embedded.clone(),
+            });
+            let store = Arc::new(Mutex::new(Store::open_memory().unwrap()));
+            let embedder = Arc::new(Mutex::new(embedder));
+            let (tx, rx) = mpsc::channel(1);
+            let consumer = tokio::spawn(run_consumer(
+                rx,
+                store.clone(),
+                embedder,
+                Arc::new(root.clone()),
+                Arc::new(None),
+                Config::default(),
+                Arc::new(Mutex::new(HashMap::new())),
+            ));
+            Self {
+                _tmp: tmp,
+                root,
+                store,
+                embedded,
+                consumer: Some(consumer),
+                tx: Some(tx),
+            }
+        }
+
+        fn write(&self, rel: &str, content: &str) {
+            let full = self.root.join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, content).unwrap();
+        }
+
+        async fn changed(&self, rel: &str) {
+            let tx = self.tx.as_ref().unwrap();
+            tx.send(vec![WatchEvent::Changed(self.root.join(rel))])
+                .await
+                .unwrap();
+            // With capacity 1, the second empty batch is accepted only after the
+            // consumer has finished processing the event batch.
+            tx.send(vec![]).await.unwrap();
+            tx.send(vec![]).await.unwrap();
+        }
+
+        fn touch(&self, rel: &str, secs_after_epoch: u64) {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(self.root.join(rel))
+                .unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs_after_epoch))
+                .unwrap();
+        }
+
+        fn embeds(&self) -> usize {
+            self.embedded.load(Ordering::SeqCst)
+        }
+
+        async fn finish(mut self) {
+            self.tx.take();
+            self.consumer.take().unwrap().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn unchanged_hash_event_skips_reembedding_and_refreshes_mtime() {
+        let h = Harness::new();
+        h.write("note.md", NOTE);
+        h.changed("note.md").await;
+        let first = h.embeds();
+        assert!(first > 0);
+
+        h.touch("note.md", 1_700_000_000);
+        h.changed("note.md").await;
+
+        assert_eq!(h.embeds(), first);
+        let record = h.store.lock().await.get_file("note.md").unwrap().unwrap();
+        assert_eq!(record.mtime, 1_700_000_000);
+
+        h.changed("note.md").await;
+        assert_eq!(h.embeds(), first);
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn skipped_file_still_gets_edges_rebuilt() {
+        let h = Harness::new();
+        h.write("a.md", "# A\nLinks to [[b]] which does not exist yet.");
+        h.changed("a.md").await;
+        h.write("b.md", "# B\nTarget note for the edge rebuild test.");
+        h.changed("b.md").await;
+        let embeds = h.embeds();
+
+        let (a_id, b_id) = {
+            let store = h.store.lock().await;
+            let a = store.get_file("a.md").unwrap().unwrap().id;
+            let b = store.get_file("b.md").unwrap().unwrap().id;
+            assert!(
+                !store
+                    .get_outgoing(a, None)
+                    .unwrap()
+                    .iter()
+                    .any(|(to, _)| *to == b)
+            );
+            (a, b)
+        };
+
+        h.touch("a.md", 1_700_000_000);
+        h.changed("a.md").await;
+
+        assert_eq!(h.embeds(), embeds);
+        let store = h.store.lock().await;
+        assert!(
+            store
+                .get_outgoing(a_id, None)
+                .unwrap()
+                .iter()
+                .any(|(to, _)| *to == b_id)
+        );
+        drop(store);
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn changed_content_is_reindexed() {
+        let h = Harness::new();
+        h.write("note.md", NOTE);
+        h.changed("note.md").await;
+        let first = h.embeds();
+
+        h.write("note.md", &format!("{NOTE}\nMore synthetic text."));
+        h.changed("note.md").await;
+
+        assert!(h.embeds() > first);
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn hash_equal_bare_record_is_still_reindexed() {
+        let h = Harness::new();
+        h.write("note.md", NOTE);
+        h.changed("note.md").await;
+        let first = h.embeds();
+
+        {
+            let store = h.store.lock().await;
+            let record = store.get_file("note.md").unwrap().unwrap();
+            store
+                .insert_file(
+                    "note.md",
+                    &record.content_hash,
+                    record.mtime,
+                    &[],
+                    record.docid.as_deref().unwrap(),
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        h.changed("note.md").await;
+
+        assert!(h.embeds() > first);
+        let store = h.store.lock().await;
+        let record = store.get_file("note.md").unwrap().unwrap();
+        assert_eq!(record.tags, vec!["rust".to_string()]);
+        assert_eq!(record.created_by.as_deref(), Some("agent-a"));
+        drop(store);
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn round_trip_move_leaving_bare_record_is_reindexed() {
+        let h = Harness::new();
+        h.write("Notes/note.md", UNDATED_NOTE);
+        h.changed("Notes/note.md").await;
+        let first = h.embeds();
+        let stamped = h
+            .store
+            .lock()
+            .await
+            .get_file("Notes/note.md")
+            .unwrap()
+            .unwrap();
+
+        {
+            let store = h.store.lock().await;
+            crate::writer::move_note("Notes/note.md", "Projects", &store, &h.root).unwrap();
+            crate::writer::move_note("Projects/note.md", "Notes", &store, &h.root).unwrap();
+            let bare = store.get_file("Notes/note.md").unwrap().unwrap();
+            assert_eq!(bare.id, stamped.id);
+            assert!(store.get_vector_ids_for_file(bare.id).unwrap().is_empty());
+        }
+        h.changed("Notes/note.md").await;
+
+        assert!(h.embeds() > first);
+        let store = h.store.lock().await;
+        let record = store.get_file("Notes/note.md").unwrap().unwrap();
+        assert!(!store.get_vector_ids_for_file(record.id).unwrap().is_empty());
+        drop(store);
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn moved_note_with_matching_hash_is_reindexed() {
+        let h = Harness::new();
+        h.write("Notes/note.md", NOTE);
+        h.changed("Notes/note.md").await;
+        let first = h.embeds();
+
+        {
+            let store = h.store.lock().await;
+            crate::writer::move_note("Notes/note.md", "Projects", &store, &h.root).unwrap();
+            let bare = store.get_file("Projects/note.md").unwrap().unwrap();
+            assert!(store.get_vector_ids_for_file(bare.id).unwrap().is_empty());
+        }
+        h.changed("Projects/note.md").await;
+
+        assert!(h.embeds() > first);
+        let store = h.store.lock().await;
+        let record = store.get_file("Projects/note.md").unwrap().unwrap();
+        assert!(!store.get_vector_ids_for_file(record.id).unwrap().is_empty());
+        drop(store);
+        h.finish().await;
+    }
 }
