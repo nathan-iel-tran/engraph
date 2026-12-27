@@ -341,7 +341,7 @@ fn disk_mtime(path: &Path) -> i64 {
 /// in the store, old entries (vec, FTS, file record) are cleaned up first.
 ///
 /// When the stored content hash matches and the stored record is complete (it
-/// has chunks, and its note date and creator match the content), embedding is
+/// has chunks, and its note date, creator and tags match the content), embedding is
 /// skipped and only the stored mtime is refreshed.
 pub fn index_file(
     rel_path: &str,
@@ -359,7 +359,8 @@ pub fn index_file(
         let (frontmatter, _body) = crate::writer::split_frontmatter(content);
         let complete = !vector_ids.is_empty()
             && record.note_date == crate::temporal::extract_note_date(&frontmatter, rel_path)
-            && record.created_by == extract_created_by(&frontmatter);
+            && record.created_by == extract_created_by(&frontmatter)
+            && record.tags == crate::chunker::extract_tags(content);
         if complete {
             store.update_file_mtime(rel_path, disk_mtime(&vault_path.join(rel_path)))?;
             return Ok(IndexFileResult {
@@ -1418,6 +1419,108 @@ mod tests {
 
         let after = store.get_file("dated.md").unwrap().unwrap();
         assert_eq!(after.note_date, original.note_date);
+    }
+
+    #[test]
+    fn test_index_file_restores_tags_after_metadata_only_update() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let content = "---\ntags: rust\n---\n\n# Note\nSynthetic tagged content.";
+        write_file(root, "tagged.md", content);
+
+        let store = Store::open_memory().unwrap();
+        let config = Config::default();
+        let mut embedder = counting_embedder();
+
+        index_file(
+            "tagged.md",
+            content,
+            "hash-a",
+            &store,
+            &mut embedder,
+            root,
+            &config,
+        )
+        .unwrap();
+        let original = store.get_file("tagged.md").unwrap().unwrap();
+        assert_eq!(original.tags, vec!["rust".to_string()]);
+
+        store
+            .insert_file(
+                "tagged.md",
+                "hash-b",
+                original.mtime,
+                &[],
+                "tag123",
+                original.created_by.as_deref(),
+                original.note_date,
+            )
+            .unwrap();
+
+        index_file(
+            "tagged.md",
+            content,
+            "hash-b",
+            &store,
+            &mut embedder,
+            root,
+            &config,
+        )
+        .unwrap();
+
+        let after = store.get_file("tagged.md").unwrap().unwrap();
+        assert_eq!(after.tags, vec!["rust".to_string()]);
+    }
+
+    #[test]
+    fn test_index_file_restores_created_by_after_metadata_only_update() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let content = "---\ncreated_by: agent-a\n---\n\n# Note\nSynthetic authored content.";
+        write_file(root, "authored.md", content);
+
+        let store = Store::open_memory().unwrap();
+        let config = Config::default();
+        let mut embedder = counting_embedder();
+
+        index_file(
+            "authored.md",
+            content,
+            "hash-a",
+            &store,
+            &mut embedder,
+            root,
+            &config,
+        )
+        .unwrap();
+        let original = store.get_file("authored.md").unwrap().unwrap();
+        assert_eq!(original.created_by.as_deref(), Some("agent-a"));
+
+        store
+            .insert_file(
+                "authored.md",
+                "hash-b",
+                original.mtime,
+                &original.tags,
+                "aut123",
+                Some("stale-agent"),
+                original.note_date,
+            )
+            .unwrap();
+
+        index_file(
+            "authored.md",
+            content,
+            "hash-b",
+            &store,
+            &mut embedder,
+            root,
+            &config,
+        )
+        .unwrap();
+
+        let after = store.get_file("authored.md").unwrap().unwrap();
+        assert_eq!(after.created_by.as_deref(), Some("agent-a"));
     }
 
     #[test]

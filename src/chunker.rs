@@ -461,6 +461,11 @@ fn make_snippet(text: &str) -> String {
     }
 }
 
+/// Tags declared in the note's frontmatter, as the indexer derives them.
+pub fn extract_tags(content: &str) -> Vec<String> {
+    parse_frontmatter(content).0
+}
+
 /// Parse YAML frontmatter and return (tags, body_without_frontmatter).
 fn parse_frontmatter(content: &str) -> (Vec<String>, &str) {
     let trimmed = content.trim_start();
