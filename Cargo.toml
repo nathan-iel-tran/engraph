@@ -2,6 +2,7 @@
 name = "engraph"
 version = "1.7.2"
 edition = "2024"
+rust-version = "1.88"
 description = "Local knowledge graph for AI agents. Hybrid search + MCP server for Obsidian vaults."
 license = "MIT"
 repository = "https://github.com/devwhodevs/engraph"
