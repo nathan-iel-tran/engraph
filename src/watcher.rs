@@ -891,6 +891,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn skipped_file_still_gets_edges_rebuilt() {
+        let h = Harness::new();
+        h.write("a.md", "# A\nLinks to [[b]] which does not exist yet.");
+        h.changed("a.md").await;
+        h.write("b.md", "# B\nTarget note for the edge rebuild test.");
+        h.changed("b.md").await;
+        let embeds = h.embeds();
+
+        let (a_id, b_id) = {
+            let store = h.store.lock().await;
+            let a = store.get_file("a.md").unwrap().unwrap().id;
+            let b = store.get_file("b.md").unwrap().unwrap().id;
+            assert!(
+                !store
+                    .get_outgoing(a, None)
+                    .unwrap()
+                    .iter()
+                    .any(|(to, _)| *to == b)
+            );
+            (a, b)
+        };
+
+        h.touch("a.md", 1_700_000_000);
+        h.changed("a.md").await;
+
+        assert_eq!(h.embeds(), embeds);
+        let store = h.store.lock().await;
+        assert!(
+            store
+                .get_outgoing(a_id, None)
+                .unwrap()
+                .iter()
+                .any(|(to, _)| *to == b_id)
+        );
+        drop(store);
+        h.finish().await;
+    }
+
+    #[tokio::test]
     async fn changed_content_is_reindexed() {
         let h = Harness::new();
         h.write("note.md", NOTE);
