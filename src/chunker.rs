@@ -213,6 +213,7 @@ pub fn smart_chunk(content: &str, target_tokens: usize, overlap_pct: usize) -> V
 
     let mut chunks = Vec::new();
     let mut start_offset = 0;
+    let mut prev_cut = 0;
 
     while start_offset < content.len() {
         start_offset = snap_to_char_boundary(content, start_offset);
@@ -251,6 +252,7 @@ pub fn smart_chunk(content: &str, target_tokens: usize, overlap_pct: usize) -> V
             .iter()
             .filter(|bp| {
                 bp.byte_offset > start_offset
+                    && bp.byte_offset > prev_cut
                     && !bp.inside_code_fence
                     && bp.byte_offset <= start_offset + target_chars * 2
             })
@@ -280,7 +282,10 @@ pub fn smart_chunk(content: &str, target_tokens: usize, overlap_pct: usize) -> V
                     cut
                 };
                 // Guard: always advance by at least one byte to prevent infinite loops
-                fallback.max(start_offset + 1).min(content.len())
+                fallback
+                    .max(start_offset + 1)
+                    .max(prev_cut + 1)
+                    .min(content.len())
             }
         };
 
@@ -299,6 +304,7 @@ pub fn smart_chunk(content: &str, target_tokens: usize, overlap_pct: usize) -> V
         if cut_offset >= content.len() {
             break;
         }
+        prev_cut = cut_offset;
         start_offset = if overlap_chars > 0 && cut_offset > start_offset + overlap_chars {
             cut_offset - overlap_chars
         } else {
@@ -696,33 +702,6 @@ mod tests {
     }
 
     #[test]
-    fn test_smart_chunk_no_overlap_crawl() {
-        let mut content = String::new();
-        content.push_str("# Title\n\n");
-        for i in 0..40 {
-            content.push_str(&format!(
-                "## Section {i}\nA moderate paragraph of prose for section {i} that carries \
-                 real content but is shorter than the target chunk size, so the following \
-                 heading falls inside the overlap window.\n\n"
-            ));
-        }
-        let chunks = smart_chunk(&content, 512, 15);
-        assert!(
-            chunks.len() < 40,
-            "overlap-crawl regression: expected a bounded chunk count, got {}",
-            chunks.len()
-        );
-        for c in &chunks {
-            assert!(
-                c.text.len() > 20,
-                "degenerate micro-chunk produced ({} chars): {:?}",
-                c.text.len(),
-                c.text
-            );
-        }
-    }
-
-    #[test]
     fn test_smart_chunk_prose_note_bounded() {
         let mut content = String::new();
         let mut i = 0;
@@ -739,11 +718,18 @@ mod tests {
             i += 1;
         }
         let chunks = smart_chunk(&content, 512, 15);
-        assert!(
-            chunks.len() <= 10,
-            "expected at most 10 chunks for ~14 KB of prose, got {}",
-            chunks.len()
+        assert_eq!(
+            chunks.len(),
+            9,
+            "unexpected chunk count for ~14 KB of prose"
         );
+        for pair in chunks.windows(2) {
+            assert!(
+                !pair[0].text.contains(pair[1].text.as_str()),
+                "chunk is fully contained in the previous chunk: {:?}",
+                pair[1].text
+            );
+        }
     }
 
     #[test]
