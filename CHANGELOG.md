@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **clippy `chunks_exact_to_as_chunks`** — `store.rs` now uses `<[T]>::as_chunks` instead of `chunks_exact`, so `cargo clippy -- -D warnings` passes on current stable.
+
+### Changed
+- **MSRV declared** — `rust-version = "1.88"` in `Cargo.toml` (required by `as_chunks`).
+- **OpenSSL disabled for llama.cpp in every build** — `CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON` moved from the CI job env to `.cargo/config.toml`, so CI, local and release builds all skip llama.cpp's optional OpenSSL (HTTPS) detection.
+
 ## v1.6.1 — Patch Release (2026-04-21)
 
 ### Fixed
