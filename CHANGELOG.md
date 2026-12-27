@@ -2,9 +2,16 @@
 
 ## Unreleased
 
+### Fixed
+- **Soft delete orphaned vectors** — `delete_note` (soft) now removes the file's vectors, FTS rows and edges like `move_note` does, so re-indexing the archived note no longer fails with a `chunks_vec` primary key conflict.
+- **Chunker overlap crawl** — `smart_chunk` only steps back by the overlap window when the chunk just emitted is larger than that window. Previously a break point inside the window made the start advance one byte per step, so a ~14 KB note with one heading produced over 300 near-duplicate chunks. Ported from [devwhodevs/engraph#41](https://github.com/devwhodevs/engraph/pull/41) by @jdubdevs.
+- **clippy `chunks_exact_to_as_chunks`** — `store.rs` now uses `<[T]>::as_chunks` instead of `chunks_exact`, so `cargo clippy -- -D warnings` passes on current stable.
+
 ### Changed
 - **Concurrent MCP reads** — `search`, `read`, `read_section`, `list`, `vault_map`, `who`, `project`, `context`, `health` and `identity` now run on a pool of read-only SQLite connections (`ReadPool`) off the async threads, and embed through a lock-free `SharedEmbed` handle to the single loaded model. They no longer queue behind each other or behind a write holding the store and embedder locks. Writes still run one at a time. `search` with intelligence enabled keeps the locked path, because the orchestrator caches its result in the database.
-- **`index_file` skips unchanged content** — when the stored `content_hash` equals the incoming one, the file is not re-chunked, re-embedded or rewritten, and the existing file id, chunk count and docid are returned. A file touched without edits no longer pays a full re-embed. Bulk `engraph index --rebuild` and the dimension migration still re-embed every file, so notes chunked by an older chunker need a rebuild to pick up chunker fixes.
+- **Watcher skips unchanged files** — a `Changed` event for a file whose content hash equals the stored hash is no longer re-chunked and re-embedded, and its stored mtime is refreshed so writer mtime-conflict checks stay correct. `index_file` itself always re-indexes. The skip applies only when the stored record is field-for-field the one the watcher's own previous `index_file` call produced and the file still owns the same chunk vector ids, so records rewritten by `move_note`, soft delete, `update_metadata` or `edit_frontmatter` (hash equal to disk but bare or stale) are re-indexed. A skipped file still goes through the pass-2 edge rebuild, so links to notes created since stay resolved. After a restart each file is indexed once before it can be skipped; startup reconciliation already skips files whose hash is unchanged.
+- **MSRV declared** — `rust-version = "1.88"` in `Cargo.toml` (required by `as_chunks`).
+- **OpenSSL disabled for llama.cpp in every build** — `CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON` moved from the CI job env to `.cargo/config.toml`, so CI, local and release builds all skip llama.cpp's optional OpenSSL (HTTPS) detection.
 
 ## v1.6.1 — Patch Release (2026-04-21)
 
