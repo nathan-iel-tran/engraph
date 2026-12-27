@@ -1,16 +1,14 @@
 //! Integration tests for engraph.
 //!
-//! All tests are `#[ignore]` because they require the ONNX model download (~23MB).
+//! All tests are `#[ignore]` because they require the GGUF embedding model download.
 //! Run with: `cargo test --test integration -- --ignored`
 
 use std::path::{Path, PathBuf};
 
-use engraph::chunker::chunk_markdown;
 use engraph::config::Config;
-use engraph::docid::generate_docid;
-use engraph::embedder::Embedder;
-use engraph::hnsw::HnswIndex;
-use engraph::indexer::{compute_file_hash, diff_vault, walk_vault};
+use engraph::indexer::run_index_shared;
+use engraph::llm::LlamaEmbed;
+use engraph::search::search_internal;
 use engraph::store::Store;
 
 use tempfile::TempDir;
@@ -48,137 +46,31 @@ fn write_file(dir: &Path, rel_path: &str, content: &str) {
     std::fs::write(&full, content).unwrap();
 }
 
-/// Index a vault directory into the given data_dir using lower-level APIs.
-/// Returns the number of files indexed.
-fn index_vault(vault_path: &Path, data_dir: &Path, config: &Config, rebuild: bool) -> usize {
-    let db_path = data_dir.join("engraph.db");
-    let store = Store::open(&db_path).unwrap();
-    let hnsw_dir = data_dir.join("hnsw");
-
-    let files = walk_vault(vault_path, &config.exclude).unwrap();
-
-    let (new_files, changed_files, deleted_files) = if rebuild {
-        (files.clone(), Vec::new(), Vec::new())
-    } else {
-        diff_vault(&files, vault_path, &store).unwrap()
-    };
-
-    // Handle deletes.
-    for record in &deleted_files {
-        store.delete_file(record.id).unwrap();
-    }
-
-    // Handle updates (delete old record, then treat as new).
-    let mut files_to_index: Vec<PathBuf> = new_files.clone();
-    for file_path in &changed_files {
-        let rel = file_path.strip_prefix(vault_path).unwrap_or(file_path);
-        let rel_str = rel.to_string_lossy().to_string();
-        if let Some(record) = store.get_file(&rel_str).unwrap() {
-            store.delete_file(record.id).unwrap();
-        }
-        files_to_index.push(file_path.clone());
-    }
-
-    // Embed and store with vectors.
-    let models_dir = data_dir.join("models");
-    let mut embedder = Embedder::new(&models_dir).unwrap();
-
-    let mut next_vid: u64 = store
-        .get_all_vectors()
-        .unwrap_or_default()
-        .iter()
-        .map(|(id, _)| *id)
-        .max()
-        .map_or(0, |m| m + 1);
-
-    for file_path in &files_to_index {
-        let content = std::fs::read_to_string(file_path).unwrap();
-        let rel = file_path.strip_prefix(vault_path).unwrap_or(file_path);
-        let rel_str = rel.to_string_lossy().to_string();
-        let hash = compute_file_hash(file_path).unwrap();
-
-        let parsed = chunk_markdown(&content);
-        let tags = parsed.tags;
-        let chunks = parsed.chunks;
-
-        let docid = generate_docid(&rel_str);
-        let file_id = store
-            .insert_file(&rel_str, &hash, 0, &tags, &docid, None, None)
-            .unwrap();
-
-        for chunk in &chunks {
-            let heading = chunk.heading.clone().unwrap_or_default();
-            let vec = embedder.embed_one(&chunk.text).unwrap();
-            let token_count = embedder.token_count(&chunk.text) as i64;
-            let vector_id = next_vid;
-            next_vid += 1;
-            store
-                .insert_chunk_with_vector(
-                    file_id,
-                    &heading,
-                    &chunk.snippet,
-                    vector_id,
-                    token_count,
-                    &vec,
-                )
-                .unwrap();
-        }
-    }
-
-    store
-        .set_meta("vault_path", &vault_path.to_string_lossy())
-        .unwrap();
-    store
-        .set_meta(
-            "last_indexed_at",
-            &format!(
-                "{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs()
-            ),
-        )
-        .unwrap();
-
-    // Rebuild HNSW from all vectors in SQLite (hnsw_rs doesn't support append after load).
-    let all_vectors = store.get_all_vectors().unwrap();
-    let mut hnsw = HnswIndex::new(all_vectors.len().max(1000));
-    for (vid, vector) in &all_vectors {
-        hnsw.insert_with_id(vector, *vid);
-    }
-    hnsw.save(&hnsw_dir).unwrap();
-
-    files_to_index.len()
+/// Shared model cache, so tests reuse the already downloaded GGUF files.
+fn models_dir() -> PathBuf {
+    Config::data_dir().unwrap().join("models")
 }
 
-/// Search using lower-level APIs and return results as (file_path, score) pairs.
-fn search_vault(query: &str, top_n: usize, data_dir: &Path) -> Vec<(String, f32)> {
-    let models_dir = data_dir.join("models");
-    let mut embedder = Embedder::new(&models_dir).unwrap();
+/// Index a vault directory into the given data_dir through the production indexer.
+/// Returns the number of files indexed.
+fn index_vault(vault_path: &Path, data_dir: &Path, config: &Config, rebuild: bool) -> usize {
+    let store = Store::open(&data_dir.join("engraph.db")).unwrap();
+    let mut embedder = LlamaEmbed::new(&models_dir(), config).unwrap();
+    let result =
+        run_index_shared(vault_path, config, &store, &mut embedder, rebuild, None).unwrap();
+    result.new_files + result.updated_files
+}
 
-    let hnsw_dir = data_dir.join("hnsw");
-    let index = HnswIndex::load(&hnsw_dir).unwrap();
-
-    let db_path = data_dir.join("engraph.db");
-    let store = Store::open(&db_path).unwrap();
-
-    let query_vec = embedder.embed_one(query).unwrap();
-    let tombstones = store.get_tombstones().unwrap();
-    let raw_results = index.search(&query_vec, top_n, &tombstones);
-
-    let mut results = Vec::new();
-    for (vector_id, distance) in raw_results {
-        if let Some(chunk) = store.get_chunk_by_vector_id(vector_id).unwrap() {
-            let file_path = store
-                .get_file_path_by_id(chunk.file_id)
-                .unwrap()
-                .unwrap_or_else(|| "<unknown>".to_string());
-            let score = 1.0 - distance;
-            results.push((file_path, score));
-        }
-    }
-    results
+/// Search using the production search path and return results as (file_path, score) pairs.
+fn search_vault(query: &str, top_n: usize, data_dir: &Path, config: &Config) -> Vec<(String, f32)> {
+    let mut embedder = LlamaEmbed::new(&models_dir(), config).unwrap();
+    let store = Store::open(&data_dir.join("engraph.db")).unwrap();
+    let output = search_internal(query, top_n, &store, &mut embedder).unwrap();
+    output
+        .results
+        .into_iter()
+        .map(|r| (r.file_path, r.score as f32))
+        .collect()
 }
 
 // ── Tests ────────────────────────────────────────────────────────
@@ -194,7 +86,7 @@ fn test_full_index_and_search() {
     let indexed = index_vault(vault_dir.path(), data_dir.path(), &config, false);
     assert!(indexed > 0, "should have indexed some files");
 
-    let results = search_vault("error handling", 5, data_dir.path());
+    let results = search_vault("error handling", 5, data_dir.path(), &config);
     assert!(!results.is_empty(), "search should return results");
 
     let file_paths: Vec<&str> = results.iter().map(|(p, _)| p.as_str()).collect();
@@ -240,7 +132,7 @@ fn test_incremental_add() {
     );
 
     // Search for the new content.
-    let results = search_vault("kubernetes pods", 5, data_dir.path());
+    let results = search_vault("kubernetes pods", 5, data_dir.path(), &config);
     let file_paths: Vec<&str> = results.iter().map(|(p, _)| p.as_str()).collect();
     assert!(
         file_paths.iter().any(|p| p.contains("note5")),
@@ -306,7 +198,7 @@ fn test_incremental_update() {
     index_vault(vault_dir.path(), data_dir.path(), &config, false);
 
     // Search for the updated content.
-    let results = search_vault("quantum computing qubits", 5, data_dir.path());
+    let results = search_vault("quantum computing qubits", 5, data_dir.path(), &config);
     let file_paths: Vec<&str> = results.iter().map(|(p, _)| p.as_str()).collect();
     assert!(
         file_paths.iter().any(|p| p.contains("note3")),
@@ -364,10 +256,6 @@ fn test_rebuild_flag() {
     // Rebuild from scratch.
     // First clear the store to simulate rebuild behavior.
     std::fs::remove_file(&db_path).unwrap();
-    let hnsw_dir = data_dir.path().join("hnsw");
-    if hnsw_dir.exists() {
-        std::fs::remove_dir_all(&hnsw_dir).unwrap();
-    }
 
     index_vault(vault_dir.path(), data_dir.path(), &config, true);
 
@@ -394,29 +282,24 @@ fn test_clear_preserves_model() {
     let config = Config::default();
     index_vault(vault_dir.path(), data_dir.path(), &config, false);
 
-    // Verify model files exist.
-    let models_dir = data_dir.path().join("models");
-    assert!(
-        models_dir.join("model.onnx").exists(),
-        "model.onnx should exist before clear"
-    );
+    let models_dir = models_dir();
+    let gguf_count = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "gguf"))
+            .count()
+    };
+    let before = gguf_count(&models_dir);
+    assert!(before > 0, "a GGUF model should exist before clear");
 
-    // Simulate `engraph clear` (without --all): remove db and hnsw, keep models.
     let db_path = data_dir.path().join("engraph.db");
-    let hnsw_dir = data_dir.path().join("hnsw");
-    let _ = std::fs::remove_file(&db_path);
-    if hnsw_dir.exists() {
-        let _ = std::fs::remove_dir_all(&hnsw_dir);
-    }
+    std::fs::remove_file(&db_path).unwrap();
 
-    // Model directory should still exist.
-    assert!(
-        models_dir.join("model.onnx").exists(),
-        "model.onnx should survive clear (without --all)"
-    );
-    assert!(
-        models_dir.join("tokenizer.json").exists(),
-        "tokenizer.json should survive clear (without --all)"
+    assert_eq!(
+        gguf_count(&models_dir),
+        before,
+        "models should survive clear (without --all)"
     );
 }
 

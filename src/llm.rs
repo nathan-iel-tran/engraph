@@ -197,7 +197,7 @@ pub trait EmbedModel: Send {
     }
 
     /// Approximate token count for `text` (used for chunk-size budgeting).
-    fn token_count(&self, text: &str) -> usize;
+    fn token_count(&self, text: &str) -> Result<usize>;
 
     /// Dimensionality of vectors produced by this model.
     fn dim(&self) -> usize;
@@ -210,7 +210,7 @@ pub trait SharedEmbedModel: Send + Sync {
     fn embed_queries(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         texts.iter().map(|t| self.embed_one(t)).collect()
     }
-    fn token_count(&self, text: &str) -> usize;
+    fn token_count(&self, text: &str) -> Result<usize>;
     fn dim(&self) -> usize;
 }
 
@@ -240,7 +240,7 @@ impl EmbedModel for SharedEmbed {
         self.0.embed_queries(texts)
     }
 
-    fn token_count(&self, text: &str) -> usize {
+    fn token_count(&self, text: &str) -> Result<usize> {
         self.0.token_count(text)
     }
 
@@ -266,7 +266,7 @@ impl EmbedModel for Box<dyn EmbedModel + Send> {
         (**self).embed_queries(texts)
     }
 
-    fn token_count(&self, text: &str) -> usize {
+    fn token_count(&self, text: &str) -> Result<usize> {
         (**self).token_count(text)
     }
 
@@ -346,8 +346,8 @@ impl SharedEmbedModel for MockLlm {
         Ok(self.hash_to_vector(text))
     }
 
-    fn token_count(&self, text: &str) -> usize {
-        text.len() / 4 + 1
+    fn token_count(&self, text: &str) -> Result<usize> {
+        Ok(text.len() / 4 + 1)
     }
 
     fn dim(&self) -> usize {
@@ -364,8 +364,8 @@ impl EmbedModel for MockLlm {
         Ok(self.hash_to_vector(text))
     }
 
-    fn token_count(&self, text: &str) -> usize {
-        text.len() / 4 + 1
+    fn token_count(&self, text: &str) -> Result<usize> {
+        Ok(text.len() / 4 + 1)
     }
 
     fn dim(&self) -> usize {
@@ -577,8 +577,8 @@ impl FlexTokenizer {
     }
 
     /// Count tokens in text.
-    pub fn token_count(&self, text: &str) -> usize {
-        self.encode(text, false).map(|ids| ids.len()).unwrap_or(0)
+    pub fn token_count(&self, text: &str) -> Result<usize> {
+        Ok(self.encode(text, false)?.len())
     }
 
     /// Look up a token's ID by string (only available with HuggingFace backend).
@@ -981,7 +981,7 @@ impl SharedEmbedModel for LlamaEmbed {
         self.embed_texts(&formatted)
     }
 
-    fn token_count(&self, text: &str) -> usize {
+    fn token_count(&self, text: &str) -> Result<usize> {
         self.tokenizer.token_count(text)
     }
 
@@ -1003,7 +1003,7 @@ impl EmbedModel for LlamaEmbed {
         SharedEmbedModel::embed_queries(&*self, texts)
     }
 
-    fn token_count(&self, text: &str) -> usize {
+    fn token_count(&self, text: &str) -> Result<usize> {
         SharedEmbedModel::token_count(self, text)
     }
 

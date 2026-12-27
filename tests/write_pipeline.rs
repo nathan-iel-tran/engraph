@@ -3,12 +3,12 @@
 
 use std::path::Path;
 
-use engraph::embedder::Embedder;
+use engraph::llm::LlamaEmbed;
 use engraph::store::Store;
 use engraph::vecstore;
 use engraph::writer::{AppendInput, CreateNoteInput, append_to_note, create_note};
 
-fn setup(vault_dir: &Path) -> (Store, Embedder) {
+fn setup(vault_dir: &Path) -> (Store, LlamaEmbed) {
     // Register sqlite-vec extension
     vecstore::init_sqlite_vec();
 
@@ -45,7 +45,7 @@ fn setup(vault_dir: &Path) -> (Store, Embedder) {
 
     // Load embedder
     let models_dir = engraph::config::Config::data_dir().unwrap().join("models");
-    let embedder = Embedder::new(&models_dir).unwrap();
+    let embedder = LlamaEmbed::new(&models_dir, &engraph::config::Config::default()).unwrap();
 
     (store, embedder)
 }

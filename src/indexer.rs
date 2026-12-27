@@ -339,7 +339,7 @@ pub fn index_file(
     let tags = parsed.tags;
     let chunks = {
         let tc = |s: &str| embedder.token_count(s);
-        split_oversized_chunks(parsed.chunks, &tc, max_tokens, overlap_tokens)
+        split_oversized_chunks(parsed.chunks, &tc, max_tokens, overlap_tokens)?
     };
 
     // Extract created_by from frontmatter
@@ -362,7 +362,7 @@ pub fn index_file(
     let token_counts: Vec<usize> = chunks
         .iter()
         .map(|c| embedder.token_count(&c.text))
-        .collect();
+        .collect::<Result<_>>()?;
     let texts: Vec<&str> = chunks.iter().map(|c| c.text.as_str()).collect();
     let mut all_vectors = Vec::with_capacity(texts.len());
     for batch in texts.chunks(config.batch_size) {
@@ -1200,6 +1200,45 @@ mod tests {
             &Config::default(),
         )
         .unwrap();
+    }
+
+    struct FailingTokenizerEmbed(crate::llm::MockLlm);
+
+    impl EmbedModel for FailingTokenizerEmbed {
+        fn embed_batch(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            self.0.embed_batch(texts)
+        }
+
+        fn embed_one(&mut self, text: &str) -> Result<Vec<f32>> {
+            self.0.embed_one(text)
+        }
+
+        fn token_count(&self, _text: &str) -> Result<usize> {
+            anyhow::bail!("tokenizer broke")
+        }
+
+        fn dim(&self) -> usize {
+            self.0.dim()
+        }
+    }
+
+    #[test]
+    fn test_index_file_fails_when_tokenizer_fails() {
+        let store = Store::open_memory().unwrap();
+        let mut embedder = FailingTokenizerEmbed(crate::llm::MockLlm::new(256));
+        let err = index_file(
+            "note.md",
+            "# Note\nsome content",
+            "hash",
+            &store,
+            &mut embedder,
+            Path::new("."),
+            &Config::default(),
+        )
+        .err()
+        .expect("tokenizer error must propagate");
+        assert!(err.to_string().contains("tokenizer broke"));
+        assert!(store.get_file("note.md").unwrap().is_none());
     }
 
     const WRITER_NOTE: &str = "---\ndate: 2026-03-25\ncreated_by: agent-a\ntags:\n  - rust\n---\n\n# Note\nSynthetic content for the writer round-trip tests.";
