@@ -149,6 +149,46 @@ pub struct Store {
     conn: Connection,
 }
 
+const READ_POOL_MAX_IDLE: usize = 8;
+
+/// Pool of read-only connections so concurrent readers never queue behind
+/// each other or behind the writer.
+pub struct ReadPool {
+    path: std::path::PathBuf,
+    idle: std::sync::Mutex<Vec<Store>>,
+}
+
+impl ReadPool {
+    pub fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            idle: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Run `f` on a pooled read-only connection, opening one if none is idle.
+    pub fn with<R>(&self, f: impl FnOnce(&Store) -> Result<R>) -> Result<R> {
+        let pooled = self
+            .idle
+            .lock()
+            .map_err(|_| anyhow::anyhow!("read pool lock poisoned"))?
+            .pop();
+        let store = match pooled {
+            Some(store) => store,
+            None => Store::open_read_only(&self.path)?,
+        };
+        let result = f(&store);
+        let mut idle = self
+            .idle
+            .lock()
+            .map_err(|_| anyhow::anyhow!("read pool lock poisoned"))?;
+        if idle.len() < READ_POOL_MAX_IDLE {
+            idle.push(store);
+        }
+        result
+    }
+}
+
 impl Store {
     /// Open a store backed by a file on disk.
     pub fn open(path: &Path) -> Result<Self> {
@@ -158,6 +198,23 @@ impl Store {
         let store = Self { conn };
         store.init()?;
         Ok(store)
+    }
+
+    /// Open a read-only connection to an existing database file.
+    ///
+    /// Does not run migrations or change journal mode, so it never takes the
+    /// write lock; in WAL mode it reads the last committed snapshot while a
+    /// writer is mid-transaction.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        crate::vecstore::init_sqlite_vec();
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("failed to open database read-only at {}", path.display()))?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")
+            .context("failed to set busy timeout")?;
+        Ok(Self { conn })
     }
 
     /// Open an in-memory store (useful for tests).
@@ -3694,5 +3751,72 @@ mod tests {
 
         assert_eq!(store.get_identity_facts(0).unwrap().len(), 1);
         assert_eq!(store.get_identity_facts(1).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn test_read_pool_reads_while_writer_holds_open_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("pool.db");
+        let writer = Store::open(&db_path).unwrap();
+        writer
+            .insert_file("committed.md", "h1", 1, &[], "aaa111", None, None)
+            .unwrap();
+
+        writer.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        writer
+            .insert_file("pending.md", "h2", 1, &[], "bbb222", None, None)
+            .unwrap();
+
+        let pool = ReadPool::new(&db_path);
+        let started = std::time::Instant::now();
+        let seen = pool
+            .with(|store| Ok(store.get_file("committed.md")?.is_some()))
+            .unwrap();
+        let hidden = pool
+            .with(|store| Ok(store.get_file("pending.md")?.is_none()))
+            .unwrap();
+
+        assert!(seen);
+        assert!(hidden);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        writer.conn.execute_batch("COMMIT").unwrap();
+    }
+
+    #[test]
+    fn test_read_pool_readers_run_concurrently() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("pool_concurrent.db");
+        Store::open(&db_path).unwrap();
+
+        let pool = std::sync::Arc::new(ReadPool::new(&db_path));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let pool = pool.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    pool.with(|store| {
+                        barrier.wait();
+                        store.get_file("missing.md").map(|f| f.is_none())
+                    })
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert!(handle.join().unwrap().unwrap());
+        }
+    }
+
+    #[test]
+    fn test_read_only_store_rejects_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ro.db");
+        Store::open(&db_path).unwrap();
+        let reader = Store::open_read_only(&db_path).unwrap();
+        assert!(
+            reader
+                .insert_file("x.md", "h", 1, &[], "ccc333", None, None)
+                .is_err()
+        );
     }
 }

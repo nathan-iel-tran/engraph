@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Changed
+- **Concurrent MCP reads** — `search`, `read`, `read_section`, `list`, `vault_map`, `who`, `project`, `context`, `health` and `identity` now run on a pool of read-only SQLite connections (`ReadPool`) off the async threads, and embed through a lock-free `SharedEmbed` handle to the single loaded model. They no longer queue behind each other or behind a write holding the store and embedder locks. Writes still run one at a time. `search` with intelligence enabled keeps the locked path, because the orchestrator caches its result in the database.
 - **`index_file` skips unchanged content** — when the stored `content_hash` equals the incoming one, the file is not re-chunked, re-embedded or rewritten, and the existing file id, chunk count and docid are returned. A file touched without edits no longer pays a full re-embed. Bulk `engraph index --rebuild` and the dimension migration still re-embed every file, so notes chunked by an older chunker need a rebuild to pick up chunker fixes.
 
 ## v1.6.1 — Patch Release (2026-04-21)
