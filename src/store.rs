@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 /// A record representing an indexed file.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FileRecord {
     pub id: i64,
     pub path: String,

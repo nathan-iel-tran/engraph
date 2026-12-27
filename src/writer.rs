@@ -1362,6 +1362,11 @@ pub fn delete_note(
             let content = std::fs::read_to_string(&new_full_path)?;
             let content_hash = compute_content_hash(&content);
 
+            for vid in store.get_vector_ids_for_file(file_record.id)? {
+                store.delete_vec(vid)?;
+            }
+            store.delete_fts_chunks_for_file(file_record.id)?;
+            store.delete_edges_for_file(file_record.id)?;
             store.delete_file(file_record.id)?;
             store.insert_file(
                 &new_rel_path,
