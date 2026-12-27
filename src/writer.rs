@@ -434,7 +434,12 @@ type ChunkData = (String, String, Vec<f32>, i64); // (heading, snippet, vector, 
 /// Chunk content, embed, and return pre-computed data ready for store insertion.
 fn precompute_chunks(content: &str, embedder: &mut impl EmbedModel) -> Result<Vec<ChunkData>> {
     let parsed = chunk_markdown(content);
-    let chunks = split_oversized_chunks(parsed.chunks, &|s| s.split_whitespace().count(), 512, 50);
+    let chunks = split_oversized_chunks(
+        parsed.chunks,
+        &|s| Ok(s.split_whitespace().count()),
+        512,
+        50,
+    )?;
 
     let texts: Vec<&str> = chunks.iter().map(|c| c.text.as_str()).collect();
     let embeddings = embedder.embed_batch(&texts)?;

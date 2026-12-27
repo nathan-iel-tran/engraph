@@ -1,3 +1,5 @@
+use anyhow::Result;
+
 /// Represents a single semantic chunk extracted from a markdown file.
 pub struct Chunk {
     /// The heading line (any `#` level), if any.
@@ -347,13 +349,13 @@ pub fn chunk_markdown(content: &str) -> ParsedMarkdown {
 /// - Subsequent sub-chunks get ` (cont.)` appended to the parent heading.
 pub fn split_oversized_chunks(
     chunks: Vec<Chunk>,
-    token_count: &dyn Fn(&str) -> usize,
+    token_count: &dyn Fn(&str) -> Result<usize>,
     max_tokens: usize,
     overlap_tokens: usize,
-) -> Vec<Chunk> {
+) -> Result<Vec<Chunk>> {
     let mut result = Vec::new();
     for chunk in chunks {
-        if token_count(&chunk.text) <= max_tokens {
+        if token_count(&chunk.text)? <= max_tokens {
             result.push(chunk);
             continue;
         }
@@ -368,11 +370,11 @@ pub fn split_oversized_chunks(
             } else {
                 format!("{current}{sentence}")
             };
-            if !current.is_empty() && token_count(&candidate) > max_tokens {
+            if !current.is_empty() && token_count(&candidate)? > max_tokens {
                 // Flush current sub-chunk
                 sub_chunks.push(current.clone());
                 // Build overlap prefix from the end of the previous sub-chunk
-                let overlap = build_overlap(&current, token_count, overlap_tokens);
+                let overlap = build_overlap(&current, token_count, overlap_tokens)?;
                 current = format!("{overlap}{sentence}");
             } else {
                 current = candidate;
@@ -401,7 +403,7 @@ pub fn split_oversized_chunks(
             });
         }
     }
-    result
+    Ok(result)
 }
 
 /// Split text into sentence-like segments, preserving delimiters.
@@ -432,9 +434,13 @@ fn split_sentences(text: &str) -> Vec<String> {
 
 /// Build an overlap string from the end of `text` that is approximately
 /// `overlap_tokens` tokens long, measured by `token_count`.
-fn build_overlap(text: &str, token_count: &dyn Fn(&str) -> usize, overlap_tokens: usize) -> String {
+fn build_overlap(
+    text: &str,
+    token_count: &dyn Fn(&str) -> Result<usize>,
+    overlap_tokens: usize,
+) -> Result<String> {
     if overlap_tokens == 0 {
-        return String::new();
+        return Ok(String::new());
     }
     // Work backwards through words to build overlap
     let words: Vec<&str> = text.split_whitespace().collect();
@@ -445,15 +451,15 @@ fn build_overlap(text: &str, token_count: &dyn Fn(&str) -> usize, overlap_tokens
         } else {
             format!("{word} {overlap}")
         };
-        if token_count(&candidate) > overlap_tokens {
+        if token_count(&candidate)? > overlap_tokens {
             break;
         }
         overlap = candidate;
     }
     if overlap.is_empty() {
-        overlap
+        Ok(overlap)
     } else {
-        format!("{overlap} ")
+        Ok(format!("{overlap} "))
     }
 }
 
@@ -870,8 +876,8 @@ mod tests {
             snippet: make_snippet(&format!("## Long Section\n{long_text}")),
         };
 
-        let token_fn = |s: &str| s.split_whitespace().count();
-        let result = split_oversized_chunks(vec![chunk], &token_fn, 512, 50);
+        let token_fn = |s: &str| Ok(s.split_whitespace().count());
+        let result = split_oversized_chunks(vec![chunk], &token_fn, 512, 50).unwrap();
 
         assert!(
             result.len() >= 2,
@@ -887,7 +893,7 @@ mod tests {
         );
         // All sub-chunks should be within token limit
         for c in &result {
-            let tokens = token_fn(&c.text);
+            let tokens = token_fn(&c.text).unwrap();
             assert!(tokens <= 512, "Sub-chunk has {tokens} tokens, exceeds 512");
         }
         // Snippets should be regenerated
@@ -904,12 +910,26 @@ mod tests {
             snippet: "## Short\nJust a few words here.".to_string(),
         };
 
-        let token_fn = |s: &str| s.split_whitespace().count();
-        let result = split_oversized_chunks(vec![chunk], &token_fn, 512, 50);
+        let token_fn = |s: &str| Ok(s.split_whitespace().count());
+        let result = split_oversized_chunks(vec![chunk], &token_fn, 512, 50).unwrap();
 
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].heading.as_deref(), Some("## Short"));
         assert_eq!(result[0].text, "## Short\nJust a few words here.");
+    }
+
+    #[test]
+    fn test_split_oversized_propagates_token_count_error() {
+        let chunk = Chunk {
+            heading: None,
+            text: "some text".to_string(),
+            snippet: "some text".to_string(),
+        };
+        let failing = |_: &str| -> Result<usize> { anyhow::bail!("tokenizer broke") };
+        let err = split_oversized_chunks(vec![chunk], &failing, 512, 50)
+            .err()
+            .expect("tokenizer error must propagate");
+        assert!(err.to_string().contains("tokenizer broke"));
     }
 
     #[test]

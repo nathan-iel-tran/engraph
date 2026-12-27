@@ -947,7 +947,7 @@ mod tests {
             texts.iter().map(|t| self.inner.embed_one(t)).collect()
         }
 
-        fn token_count(&self, text: &str) -> usize {
+        fn token_count(&self, text: &str) -> anyhow::Result<usize> {
             self.inner.token_count(text)
         }
 
@@ -993,7 +993,7 @@ mod tests {
                 self.1.push(t.len());
                 self.0.embed_queries(t)
             }
-            fn token_count(&self, t: &str) -> usize {
+            fn token_count(&self, t: &str) -> anyhow::Result<usize> {
                 self.0.token_count(t)
             }
             fn dim(&self) -> usize {
@@ -1021,7 +1021,7 @@ mod tests {
             texts.iter().skip(1).map(|t| self.0.embed_one(t)).collect()
         }
 
-        fn token_count(&self, text: &str) -> usize {
+        fn token_count(&self, text: &str) -> anyhow::Result<usize> {
             self.0.token_count(text)
         }
 

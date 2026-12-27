@@ -1148,8 +1148,8 @@ mod tests {
         fn embed_batch(&mut self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
             Ok(texts.iter().map(|_| vec![0.0; 384]).collect())
         }
-        fn token_count(&self, text: &str) -> usize {
-            text.split_whitespace().count()
+        fn token_count(&self, text: &str) -> anyhow::Result<usize> {
+            Ok(text.split_whitespace().count())
         }
         fn dim(&self) -> usize {
             384

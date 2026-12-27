@@ -782,7 +782,7 @@ mod tests {
             self.inner.embed_batch(texts)
         }
 
-        fn token_count(&self, text: &str) -> usize {
+        fn token_count(&self, text: &str) -> anyhow::Result<usize> {
             self.inner.token_count(text)
         }
 

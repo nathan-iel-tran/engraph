@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Fixed
+- **Tokenizer errors no longer become a zero token count** — `FlexTokenizer::token_count` and `EmbedModel::token_count` return `Result<usize>` instead of mapping a failed encode to 0. `split_oversized_chunks` and `index_file` propagate the error, so a broken tokenizer fails the index instead of storing wrong chunk sizes.
+- **Integration tests compile again** — `tests/integration.rs` and `tests/write_pipeline.rs` now drive `LlamaEmbed`, `run_index_shared` and `search_internal` instead of the removed ONNX `Embedder`/HNSW APIs. CI runs `cargo test --tests --no-run` so they cannot rot again.
 - **Soft delete orphaned vectors** — `delete_note` (soft) now removes the file's vectors, FTS rows and edges like `move_note` does, so re-indexing the archived note no longer fails with a `chunks_vec` primary key conflict.
 - **Chunker overlap crawl** — `smart_chunk` only steps back by the overlap window when the chunk just emitted is larger than that window. Previously a break point inside the window made the start advance one byte per step, so a ~14 KB note with one heading produced over 300 near-duplicate chunks. Ported from [devwhodevs/engraph#41](https://github.com/devwhodevs/engraph/pull/41) by @jdubdevs.
 - **clippy `chunks_exact_to_as_chunks`** — `store.rs` now uses `<[T]>::as_chunks` instead of `chunks_exact`, so `cargo clippy -- -D warnings` passes on current stable.
