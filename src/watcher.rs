@@ -293,18 +293,24 @@ async fn is_recent_write(recent_writes: &RecentWrites, path: &Path) -> bool {
     false
 }
 
-/// File records exactly as `index_file` left them after a watcher-driven index.
-type IndexStamps = HashMap<String, FileRecord>;
+struct IndexStamp {
+    record: FileRecord,
+    vector_ids: Vec<u64>,
+}
+
+/// File records and chunk vector ids exactly as `index_file` left them after a watcher-driven index.
+type IndexStamps = HashMap<String, IndexStamp>;
 
 fn record_stamp(store: &Store, stamps: &mut IndexStamps, rel: &str) {
-    match store.get_file(rel) {
-        Ok(Some(record)) => {
-            stamps.insert(rel.to_string(), record);
-        }
-        _ => {
-            stamps.remove(rel);
-        }
-    }
+    let Ok(Some(record)) = store.get_file(rel) else {
+        stamps.remove(rel);
+        return;
+    };
+    let Ok(vector_ids) = store.get_vector_ids_for_file(record.id) else {
+        stamps.remove(rel);
+        return;
+    };
+    stamps.insert(rel.to_string(), IndexStamp { record, vector_ids });
 }
 
 fn disk_mtime(path: &Path) -> Option<i64> {
@@ -322,33 +328,34 @@ fn disk_mtime(path: &Path) -> Option<i64> {
 /// metadata edits) leave records whose hash matches the disk but whose chunks,
 /// note date or tags were not rebuilt. So the skip applies only when the stored
 /// record is field-for-field the one this watcher's own `index_file` call
-/// produced; any later write replaces the record and defeats the match. On a
-/// skip the stored mtime is refreshed so writer mtime-conflict checks hold.
+/// produced and still owns the same chunk vectors; any later write replaces the
+/// record or its chunks and defeats the match (file ids can be reused and
+/// `indexed_at` has one-second resolution, so the record alone is not proof).
+/// On a skip the stored mtime is refreshed so writer mtime-conflict checks hold.
+/// Returns the file id when the event is skipped.
 fn skip_unchanged(
     store: &Store,
     stamps: &mut IndexStamps,
     rel: &str,
     path: &Path,
     disk_hash: &str,
-) -> bool {
-    let Some(stamp) = stamps.get(rel) else {
-        return false;
-    };
-    let Ok(Some(record)) = store.get_file(rel) else {
-        return false;
-    };
-    if record.content_hash != disk_hash || record != *stamp {
-        return false;
+) -> Option<i64> {
+    let stamp = stamps.get(rel)?;
+    let record = store.get_file(rel).ok().flatten()?;
+    if record.content_hash != disk_hash || record != stamp.record {
+        return None;
+    }
+    let vector_ids = store.get_vector_ids_for_file(record.id).ok()?;
+    if vector_ids != stamp.vector_ids {
+        return None;
     }
     if let Some(mtime) = disk_mtime(path)
         && mtime != record.mtime
     {
-        if store.update_file_mtime(rel, mtime).is_err() {
-            return false;
-        }
+        store.update_file_mtime(rel, mtime).ok()?;
         record_stamp(store, stamps, rel);
     }
-    true
+    Some(record.id)
 }
 
 /// Consumer async task that processes batches of watch events.
@@ -413,8 +420,11 @@ pub async fn run_consumer(
                     };
 
                     let store_guard = store.lock().await;
-                    if skip_unchanged(&store_guard, &mut stamps, &rel, path, &content_hash) {
+                    if let Some(file_id) =
+                        skip_unchanged(&store_guard, &mut stamps, &rel, path, &content_hash)
+                    {
                         tracing::debug!(path = %rel, "content unchanged since last watcher index, skipping");
+                        affected_file_ids.push(file_id);
                         continue;
                     }
                     // Check if file is new (not yet in store) before indexing
@@ -488,6 +498,7 @@ pub async fn run_consumer(
                         .to_string_lossy()
                         .to_string();
 
+                    stamps.remove(&rel);
                     let store_guard = store.lock().await;
 
                     // Capture mean vector BEFORE removal for centroid adjustment
@@ -549,6 +560,9 @@ pub async fn run_consumer(
                         .unwrap_or(to)
                         .to_string_lossy()
                         .to_string();
+
+                    stamps.remove(&old_rel);
+                    stamps.remove(&new_rel);
 
                     // Phase 1: Store operations under lock
                     let needs_frontmatter_strip = {
@@ -778,6 +792,7 @@ mod tests {
     }
 
     const NOTE: &str = "---\ndate: 2026-03-25\ncreated_by: agent-a\ntags:\n  - rust\n---\n\n# Note\nSynthetic content for the watcher skip tests.";
+    const UNDATED_NOTE: &str = "---\ncreated_by: agent-a\ntags:\n  - rust\n---\n\n# Note\nSynthetic content for the watcher skip tests.";
 
     struct Harness {
         _tmp: TempDir,
@@ -918,6 +933,38 @@ mod tests {
         let record = store.get_file("note.md").unwrap().unwrap();
         assert_eq!(record.tags, vec!["rust".to_string()]);
         assert_eq!(record.created_by.as_deref(), Some("agent-a"));
+        drop(store);
+        h.finish().await;
+    }
+
+    #[tokio::test]
+    async fn round_trip_move_leaving_bare_record_is_reindexed() {
+        let h = Harness::new();
+        h.write("Notes/note.md", UNDATED_NOTE);
+        h.changed("Notes/note.md").await;
+        let first = h.embeds();
+        let stamped = h
+            .store
+            .lock()
+            .await
+            .get_file("Notes/note.md")
+            .unwrap()
+            .unwrap();
+
+        {
+            let store = h.store.lock().await;
+            crate::writer::move_note("Notes/note.md", "Projects", &store, &h.root).unwrap();
+            crate::writer::move_note("Projects/note.md", "Notes", &store, &h.root).unwrap();
+            let bare = store.get_file("Notes/note.md").unwrap().unwrap();
+            assert_eq!(bare.id, stamped.id);
+            assert!(store.get_vector_ids_for_file(bare.id).unwrap().is_empty());
+        }
+        h.changed("Notes/note.md").await;
+
+        assert!(h.embeds() > first);
+        let store = h.store.lock().await;
+        let record = store.get_file("Notes/note.md").unwrap().unwrap();
+        assert!(!store.get_vector_ids_for_file(record.id).unwrap().is_empty());
         drop(store);
         h.finish().await;
     }
