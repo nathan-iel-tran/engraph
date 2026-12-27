@@ -189,6 +189,13 @@ pub trait EmbedModel: Send {
             .ok_or_else(|| anyhow::anyhow!("embed_batch returned empty results"))
     }
 
+    /// Embed several query strings in one call.
+    ///
+    /// Models override this to share one inference context across the batch.
+    fn embed_queries(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        texts.iter().map(|t| self.embed_one(t)).collect()
+    }
+
     /// Approximate token count for `text` (used for chunk-size budgeting).
     fn token_count(&self, text: &str) -> usize;
 
@@ -200,6 +207,9 @@ pub trait EmbedModel: Send {
 pub trait SharedEmbedModel: Send + Sync {
     fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
     fn embed_one(&self, text: &str) -> Result<Vec<f32>>;
+    fn embed_queries(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        texts.iter().map(|t| self.embed_one(t)).collect()
+    }
     fn token_count(&self, text: &str) -> usize;
     fn dim(&self) -> usize;
 }
@@ -226,6 +236,10 @@ impl EmbedModel for SharedEmbed {
         self.0.embed_one(text)
     }
 
+    fn embed_queries(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        self.0.embed_queries(texts)
+    }
+
     fn token_count(&self, text: &str) -> usize {
         self.0.token_count(text)
     }
@@ -246,6 +260,10 @@ impl EmbedModel for Box<dyn EmbedModel + Send> {
 
     fn embed_one(&mut self, text: &str) -> Result<Vec<f32>> {
         (**self).embed_one(text)
+    }
+
+    fn embed_queries(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        (**self).embed_queries(texts)
     }
 
     fn token_count(&self, text: &str) -> usize {
@@ -582,34 +600,60 @@ impl FlexTokenizer {
     }
 }
 
-/// Load tokenizer for a model. Tries external tokenizer.json first, falls back to GGUF-embedded.
+/// Pick the first tokenizer source that yields one: cached files, then the
+/// GGUF's own tokenizer, then network downloads.
+fn first_tokenizer<T>(
+    cached: impl FnOnce() -> Option<T>,
+    gguf: impl FnOnce() -> Option<T>,
+    download: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    cached().or_else(gguf).or_else(download)
+}
+
+/// Load tokenizer for a model without touching the network when the GGUF
+/// carries its own tokenizer. Downloads are the last resort.
 fn load_tokenizer_for_model(uri: &HfModelUri, models_dir: &Path) -> Result<FlexTokenizer> {
-    // First try: external tokenizer.json from candidate repos.
-    if let Some(tok) = try_external_tokenizer(uri, models_dir) {
-        return Ok(FlexTokenizer::HuggingFace(Box::new(tok)));
-    }
-
-    // Fallback: load tokenizer from GGUF file metadata.
     let model_path = uri.cache_path(models_dir);
-    if model_path.exists() {
-        tracing::info!(
-            "no external tokenizer found, loading from GGUF: {}",
-            model_path.display()
-        );
-        let tok = shimmytok::Tokenizer::from_gguf_file(&model_path)
-            .map_err(|e| anyhow::anyhow!("loading tokenizer from GGUF metadata: {e}"))?;
-        return Ok(FlexTokenizer::Gguf(Box::new(tok)));
-    }
+    let mut gguf_error: Option<String> = None;
+    let tokenizer = first_tokenizer(
+        || {
+            cached_external_tokenizer(uri, models_dir)
+                .map(|tok| FlexTokenizer::HuggingFace(Box::new(tok)))
+        },
+        || {
+            if !model_path.exists() {
+                return None;
+            }
+            tracing::info!("loading tokenizer from GGUF: {}", model_path.display());
+            match shimmytok::Tokenizer::from_gguf_file(&model_path) {
+                Ok(tok) => Some(FlexTokenizer::Gguf(Box::new(tok))),
+                Err(e) => {
+                    tracing::warn!("loading tokenizer from GGUF metadata failed: {e}");
+                    gguf_error = Some(e.to_string());
+                    None
+                }
+            }
+        },
+        || {
+            download_external_tokenizer(uri, models_dir)
+                .map(|tok| FlexTokenizer::HuggingFace(Box::new(tok)))
+        },
+    );
+    tokenizer.ok_or_else(|| tokenizer_not_found_error(&uri.repo, gguf_error.as_deref()))
+}
 
-    bail!(
-        "could not find tokenizer for model '{}': no external tokenizer.json \
-         and GGUF file not yet downloaded",
-        uri.repo
+fn tokenizer_not_found_error(repo: &str, gguf_error: Option<&str>) -> anyhow::Error {
+    let gguf = match gguf_error {
+        Some(e) => format!("the GGUF tokenizer failed to load: {e}"),
+        None => "no usable tokenizer in the GGUF".to_string(),
+    };
+    anyhow::anyhow!(
+        "could not find tokenizer for model '{repo}': no cached or downloadable tokenizer.json \
+         and {gguf}"
     )
 }
 
-/// Try downloading tokenizer.json from candidate HuggingFace repos.
-fn try_external_tokenizer(uri: &HfModelUri, models_dir: &Path) -> Option<tokenizers::Tokenizer> {
+fn tokenizer_candidate_repos(uri: &HfModelUri) -> Vec<String> {
     let mut candidates: Vec<String> = vec![uri.repo.clone()];
 
     // Non-GGUF variant: "org/model-GGUF" → "org/model"
@@ -637,28 +681,36 @@ fn try_external_tokenizer(uri: &HfModelUri, models_dir: &Path) -> Option<tokeniz
             candidates.push(format!("Qwen/{base_name}"));
         }
     }
+    candidates
+}
 
-    for repo in &candidates {
-        let tok_uri = HfModelUri {
-            repo: repo.clone(),
-            filename: "tokenizer.json".to_string(),
-        };
-        let tok_path = tok_uri.cache_path(models_dir);
-
-        if tok_path.exists()
-            && let Ok(tok) = tokenizers::Tokenizer::from_file(&tok_path)
-        {
-            return Some(tok);
-        }
-
-        if let Ok(p) = ensure_model(&tok_uri, models_dir)
-            && let Ok(tok) = tokenizers::Tokenizer::from_file(&p)
-        {
-            return Some(tok);
-        }
+fn tokenizer_json_uri(repo: &str) -> HfModelUri {
+    HfModelUri {
+        repo: repo.to_string(),
+        filename: "tokenizer.json".to_string(),
     }
+}
 
-    None
+/// A tokenizer.json already on disk from an earlier download.
+fn cached_external_tokenizer(uri: &HfModelUri, models_dir: &Path) -> Option<tokenizers::Tokenizer> {
+    tokenizer_candidate_repos(uri).iter().find_map(|repo| {
+        let tok_path = tokenizer_json_uri(repo).cache_path(models_dir);
+        if !tok_path.exists() {
+            return None;
+        }
+        tokenizers::Tokenizer::from_file(&tok_path).ok()
+    })
+}
+
+/// Download tokenizer.json from candidate HuggingFace repos.
+fn download_external_tokenizer(
+    uri: &HfModelUri,
+    models_dir: &Path,
+) -> Option<tokenizers::Tokenizer> {
+    tokenizer_candidate_repos(uri).iter().find_map(|repo| {
+        let path = ensure_model(&tokenizer_json_uri(repo), models_dir).ok()?;
+        tokenizers::Tokenizer::from_file(&path).ok()
+    })
 }
 
 /// Default model URIs for the intelligence layer.
@@ -801,24 +853,105 @@ impl LlamaEmbed {
             .embeddings_seq_ith(0)
             .map_err(|e| anyhow::anyhow!("getting embeddings: {e}"))?;
 
-        // Truncate to target dimensionality.
-        let full_dim = embeddings.len();
-        let truncated: Vec<f32> = if full_dim > self.dim {
+        Ok(self.finish_embedding(embeddings))
+    }
+
+    fn finish_embedding(&self, embeddings: &[f32]) -> Vec<f32> {
+        let truncated: Vec<f32> = if embeddings.len() > self.dim {
             embeddings[..self.dim].to_vec()
         } else {
             embeddings.to_vec()
         };
 
-        // L2 normalize.
         let norm: f32 = truncated.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let normalized = if norm > 0.0 {
+        if norm > 0.0 {
             truncated.iter().map(|x| x / norm).collect()
         } else {
             truncated
-        };
-
-        Ok(normalized)
+        }
     }
+
+    /// Embed several texts, sharing one llama.cpp context per group of up to
+    /// `MAX_BATCH_TOKENS` tokens instead of creating a context per text.
+    fn embed_texts(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        const MAX_BATCH_TOKENS: usize = 2048;
+        const MAX_BATCH_SEQUENCES: usize = 256;
+
+        let mut tokenized = Vec::with_capacity(texts.len());
+        for text in texts {
+            let tokens = self
+                .model
+                .str_to_token(text, AddBos::Never)
+                .map_err(|e| anyhow::anyhow!("tokenization failed: {e}"))?;
+            if tokens.is_empty() {
+                bail!("tokenizer returned empty token sequence");
+            }
+            tokenized.push(tokens);
+        }
+
+        let lengths: Vec<usize> = tokenized.iter().map(|t| t.len()).collect();
+        let mut out = Vec::with_capacity(texts.len());
+        for range in batch_ranges(&lengths, MAX_BATCH_TOKENS, MAX_BATCH_SEQUENCES) {
+            let total: usize = lengths[range.clone()].iter().sum();
+            let group = &tokenized[range];
+            let longest = group.iter().map(|t| t.len()).max().unwrap_or(0);
+
+            let ctx_params = LlamaContextParams::default()
+                .with_embeddings(true)
+                .with_n_ctx(std::num::NonZeroU32::new(
+                    ((longest.max(64) + 16) * group.len()) as u32,
+                ))
+                .with_n_seq_max(group.len() as u32)
+                .with_n_ubatch((total as u32).max(512))
+                .with_n_batch((total as u32).max(512));
+            let mut ctx = self
+                .model
+                .new_context(llama_backend()?, ctx_params)
+                .map_err(|e| anyhow::anyhow!("creating embedding context: {e}"))?;
+
+            let mut batch = LlamaBatch::new(total + 16, group.len() as i32);
+            for (seq, tokens) in group.iter().enumerate() {
+                batch
+                    .add_sequence(tokens, seq as i32, true)
+                    .map_err(|e| anyhow::anyhow!("adding sequence to batch: {e}"))?;
+            }
+            ctx.encode(&mut batch)
+                .map_err(|e| anyhow::anyhow!("embedding encode failed: {e}"))?;
+
+            for seq in 0..group.len() {
+                let embeddings = ctx
+                    .embeddings_seq_ith(seq as i32)
+                    .map_err(|e| anyhow::anyhow!("getting embeddings: {e}"))?;
+                out.push(self.finish_embedding(embeddings));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Split item lengths into consecutive groups holding at most `max_tokens`
+/// tokens and `max_sequences` items; an item over the token cap gets its own group.
+fn batch_ranges(
+    lengths: &[usize],
+    max_tokens: usize,
+    max_sequences: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < lengths.len() {
+        let mut end = start;
+        let mut total = 0;
+        while end < lengths.len()
+            && end - start < max_sequences
+            && (end == start || total + lengths[end] <= max_tokens)
+        {
+            total += lengths[end];
+            end += 1;
+        }
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
 }
 
 impl SharedEmbedModel for LlamaEmbed {
@@ -840,6 +973,14 @@ impl SharedEmbedModel for LlamaEmbed {
         self.embed_text(&formatted)
     }
 
+    fn embed_queries(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let formatted: Vec<String> = texts
+            .iter()
+            .map(|t| self.prompt_format.format_query(t))
+            .collect();
+        self.embed_texts(&formatted)
+    }
+
     fn token_count(&self, text: &str) -> usize {
         self.tokenizer.token_count(text)
     }
@@ -856,6 +997,10 @@ impl EmbedModel for LlamaEmbed {
 
     fn embed_one(&mut self, text: &str) -> Result<Vec<f32>> {
         SharedEmbedModel::embed_one(&*self, text)
+    }
+
+    fn embed_queries(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        SharedEmbedModel::embed_queries(&*self, texts)
     }
 
     fn token_count(&self, text: &str) -> usize {
@@ -1682,5 +1827,57 @@ mod tests {
         let json = r#"{"intent":"exact","expansions":["BRE-1234"]}"#;
         let result = parse_orchestration_json(json).unwrap();
         assert!(result.date_range.is_none());
+    }
+
+    #[test]
+    fn test_tokenizer_error_carries_gguf_parse_failure() {
+        let msg = tokenizer_not_found_error("org/model-GGUF", Some("bad vocab")).to_string();
+        assert!(msg.contains("org/model-GGUF"), "{msg}");
+        assert!(msg.contains("bad vocab"), "{msg}");
+    }
+
+    #[test]
+    fn test_first_tokenizer_skips_download_when_gguf_has_one() {
+        let downloaded = std::cell::Cell::new(false);
+        let picked = first_tokenizer(
+            || None,
+            || Some("gguf"),
+            || {
+                downloaded.set(true);
+                Some("download")
+            },
+        );
+        assert_eq!(picked, Some("gguf"));
+        assert!(!downloaded.get());
+    }
+
+    #[test]
+    fn test_first_tokenizer_prefers_cached_then_downloads_last() {
+        assert_eq!(
+            first_tokenizer(|| Some("cached"), || Some("gguf"), || Some("download")),
+            Some("cached")
+        );
+        assert_eq!(
+            first_tokenizer(|| None, || None, || Some("download")),
+            Some("download")
+        );
+    }
+
+    #[test]
+    fn test_batch_ranges_caps_tokens_and_sequences() {
+        assert_eq!(
+            batch_ranges(&[], 10, 3),
+            Vec::<std::ops::Range<usize>>::new()
+        );
+        assert_eq!(batch_ranges(&[4, 4, 4], 10, 8), vec![0..2, 2..3]);
+        assert_eq!(
+            batch_ranges(&[1, 1, 1, 1, 1], 100, 2),
+            vec![0..2, 2..4, 4..5]
+        );
+        assert_eq!(batch_ranges(&[50, 2], 10, 8), vec![0..1, 1..2]);
+        let many = vec![1usize; 600];
+        let ranges = batch_ranges(&many, 2048, 256);
+        assert!(ranges.iter().all(|r| r.len() <= 256));
+        assert_eq!(ranges.iter().map(|r| r.len()).sum::<usize>(), 600);
     }
 }
