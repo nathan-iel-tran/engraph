@@ -341,6 +341,30 @@ pub fn index_file(
         });
     }
 
+    index_file_unconditional(
+        rel_path,
+        content,
+        content_hash,
+        store,
+        embedder,
+        vault_path,
+        config,
+    )
+}
+
+/// Chunk, embed and store a file even when its content hash is unchanged.
+///
+/// Used by bulk indexing, where a rebuild or dimension migration has already
+/// cleared the vectors and chunks of files whose hashes still match.
+fn index_file_unconditional(
+    rel_path: &str,
+    content: &str,
+    content_hash: &str,
+    store: &Store,
+    embedder: &mut impl EmbedModel,
+    vault_path: &Path,
+    config: &Config,
+) -> Result<IndexFileResult> {
     let max_tokens = 512;
     let overlap_tokens = 50;
 
@@ -645,7 +669,8 @@ fn run_index_inner(
     store.conn().execute_batch("BEGIN DEFERRED")?;
     for (rel_str, content, hash) in &file_contents {
         pb.set_message(rel_str.clone());
-        let result = index_file(rel_str, content, hash, store, embedder, vault_path, config)?;
+        let result =
+            index_file_unconditional(rel_str, content, hash, store, embedder, vault_path, config)?;
         total_chunks += result.total_chunks;
         indexed_rel_paths.push(rel_str.clone());
         pb.inc(1);
@@ -1246,5 +1271,29 @@ mod tests {
         )
         .unwrap();
         assert!(embedder.embedded_texts > embedded_after_first);
+    }
+
+    #[test]
+    fn test_rebuild_restores_vectors_for_unchanged_files() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        write_file(
+            root,
+            "note.md",
+            "# Note\nSynthetic content for the rebuild test.",
+        );
+
+        let store = Store::open_memory().unwrap();
+        let config = Config::default();
+        let mut embedder = crate::llm::MockLlm::new(256);
+        let query = embedder.embed_one("query").unwrap();
+
+        run_index_shared(root, &config, &store, &mut embedder, false, None).unwrap();
+        let before = store.search_vec(&query, 10, &Default::default()).unwrap();
+        assert!(!before.is_empty());
+
+        run_index_shared(root, &config, &store, &mut embedder, true, None).unwrap();
+        let after = store.search_vec(&query, 10, &Default::default()).unwrap();
+        assert_eq!(after.len(), before.len());
     }
 }
