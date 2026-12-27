@@ -15,6 +15,9 @@
 - **MSRV declared** — `rust-version = "1.88"` in `Cargo.toml` (required by `as_chunks`).
 - **OpenSSL disabled for llama.cpp in every build** — `CMAKE_DISABLE_FIND_PACKAGE_OpenSSL=ON` moved from the CI job env to `.cargo/config.toml`, so CI, local and release builds all skip llama.cpp's optional OpenSSL (HTTPS) detection.
 
+### CI
+- **chore-2: macOS check on `macos-26-intel`** — the `check` matrix moves from `macos-latest` (GitHub's capacity-starved arm64 pool, where jobs queued 15 min and were cancelled) to the Intel hosted runner, which acquires a runner in seconds.
+
 ## v1.6.1 — Patch Release (2026-04-21)
 
 ### Fixed
