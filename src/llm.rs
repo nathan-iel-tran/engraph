@@ -614,6 +614,7 @@ fn first_tokenizer<T>(
 /// carries its own tokenizer. Downloads are the last resort.
 fn load_tokenizer_for_model(uri: &HfModelUri, models_dir: &Path) -> Result<FlexTokenizer> {
     let model_path = uri.cache_path(models_dir);
+    let mut gguf_error: Option<String> = None;
     let tokenizer = first_tokenizer(
         || {
             cached_external_tokenizer(uri, models_dir)
@@ -628,6 +629,7 @@ fn load_tokenizer_for_model(uri: &HfModelUri, models_dir: &Path) -> Result<FlexT
                 Ok(tok) => Some(FlexTokenizer::Gguf(Box::new(tok))),
                 Err(e) => {
                     tracing::warn!("loading tokenizer from GGUF metadata failed: {e}");
+                    gguf_error = Some(e.to_string());
                     None
                 }
             }
@@ -637,13 +639,18 @@ fn load_tokenizer_for_model(uri: &HfModelUri, models_dir: &Path) -> Result<FlexT
                 .map(|tok| FlexTokenizer::HuggingFace(Box::new(tok)))
         },
     );
-    tokenizer.ok_or_else(|| {
-        anyhow::anyhow!(
-            "could not find tokenizer for model '{}': no cached or downloadable tokenizer.json \
-             and no usable tokenizer in the GGUF",
-            uri.repo
-        )
-    })
+    tokenizer.ok_or_else(|| tokenizer_not_found_error(&uri.repo, gguf_error.as_deref()))
+}
+
+fn tokenizer_not_found_error(repo: &str, gguf_error: Option<&str>) -> anyhow::Error {
+    let gguf = match gguf_error {
+        Some(e) => format!("the GGUF tokenizer failed to load: {e}"),
+        None => "no usable tokenizer in the GGUF".to_string(),
+    };
+    anyhow::anyhow!(
+        "could not find tokenizer for model '{repo}': no cached or downloadable tokenizer.json \
+         and {gguf}"
+    )
 }
 
 fn tokenizer_candidate_repos(uri: &HfModelUri) -> Vec<String> {
@@ -1820,6 +1827,13 @@ mod tests {
         let json = r#"{"intent":"exact","expansions":["BRE-1234"]}"#;
         let result = parse_orchestration_json(json).unwrap();
         assert!(result.date_range.is_none());
+    }
+
+    #[test]
+    fn test_tokenizer_error_carries_gguf_parse_failure() {
+        let msg = tokenizer_not_found_error("org/model-GGUF", Some("bad vocab")).to_string();
+        assert!(msg.contains("org/model-GGUF"), "{msg}");
+        assert!(msg.contains("bad vocab"), "{msg}");
     }
 
     #[test]

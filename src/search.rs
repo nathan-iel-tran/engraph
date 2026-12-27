@@ -128,6 +128,12 @@ pub fn search_with_intelligence(
     let query_vecs = embedder
         .embed_queries(&variants)
         .context("embedding query")?;
+    anyhow::ensure!(
+        query_vecs.len() == variants.len(),
+        "embed_queries returned {} vectors for {} query variants",
+        query_vecs.len(),
+        variants.len()
+    );
 
     for (expanded_query, query_vec) in variants.iter().zip(&query_vecs) {
         let tombstones = std::collections::HashSet::new();
@@ -998,5 +1004,42 @@ mod tests {
         let mut probe = Probe(&mut embedder, &mut seen);
         search_internal("budget Budget budget", 5, &store, &mut probe).unwrap();
         assert_eq!(seen, vec![3]);
+    }
+
+    struct ShortEmbedder(crate::llm::MockLlm);
+
+    impl EmbedModel for ShortEmbedder {
+        fn embed_batch(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            self.0.embed_batch(texts)
+        }
+
+        fn embed_one(&mut self, text: &str) -> Result<Vec<f32>> {
+            self.0.embed_one(text)
+        }
+
+        fn embed_queries(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            texts.iter().skip(1).map(|t| self.0.embed_one(t)).collect()
+        }
+
+        fn token_count(&self, text: &str) -> usize {
+            self.0.token_count(text)
+        }
+
+        fn dim(&self) -> usize {
+            self.0.dim()
+        }
+    }
+
+    #[test]
+    fn test_embed_queries_returning_too_few_vectors_is_an_error() {
+        let store = Store::open_memory().unwrap();
+        let mut embedder = ShortEmbedder(crate::llm::MockLlm::new(256));
+
+        let err = match search_internal("budget review notes", 5, &store, &mut embedder) {
+            Ok(_) => panic!("expected an error"),
+            Err(e) => e,
+        };
+
+        assert!(err.to_string().contains("embed_queries returned"), "{err}");
     }
 }
