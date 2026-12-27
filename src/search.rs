@@ -118,15 +118,20 @@ pub fn search_with_intelligence(
     let mut all_semantic: Vec<RankedResult> = Vec::new();
     let mut all_fts: Vec<RankedResult> = Vec::new();
 
-    for expanded_query in &orchestration.expansions {
-        // Semantic lane
-        let query_vec = embedder
-            .embed_one(expanded_query)
-            .context("embedding query")?;
+    let mut seen_variants = std::collections::HashSet::new();
+    let variants: Vec<&str> = orchestration
+        .expansions
+        .iter()
+        .map(|e| e.as_str())
+        .filter(|e| seen_variants.insert(e.trim().to_lowercase()))
+        .collect();
+    let query_vecs = embedder
+        .embed_queries(&variants)
+        .context("embedding query")?;
+
+    for (expanded_query, query_vec) in variants.iter().zip(&query_vecs) {
         let tombstones = std::collections::HashSet::new();
-        let raw_results = config
-            .store
-            .search_vec(&query_vec, top_n * 3, &tombstones)?;
+        let raw_results = config.store.search_vec(query_vec, top_n * 3, &tombstones)?;
 
         // Group semantic results by file_path, keeping best per file.
         let mut sem_by_file: HashMap<String, RankedResult> = HashMap::new();
@@ -913,5 +918,85 @@ mod tests {
         // "shared.md" should have the FTS score (0.9 > 0.8)
         let shared = merged.iter().find(|r| r.file_path == "shared.md").unwrap();
         assert!((shared.score - 0.9).abs() < 1e-10);
+    }
+
+    struct CallCountingEmbedder {
+        inner: crate::llm::MockLlm,
+        inference_calls: usize,
+    }
+
+    impl EmbedModel for CallCountingEmbedder {
+        fn embed_batch(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            self.inference_calls += 1;
+            self.inner.embed_batch(texts)
+        }
+
+        fn embed_one(&mut self, text: &str) -> Result<Vec<f32>> {
+            self.inference_calls += 1;
+            self.inner.embed_one(text)
+        }
+
+        fn embed_queries(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            self.inference_calls += 1;
+            texts.iter().map(|t| self.inner.embed_one(t)).collect()
+        }
+
+        fn token_count(&self, text: &str) -> usize {
+            self.inner.token_count(text)
+        }
+
+        fn dim(&self) -> usize {
+            self.inner.dim()
+        }
+    }
+
+    #[test]
+    fn test_query_variants_are_embedded_in_one_call() {
+        let store = Store::open_memory().unwrap();
+        let mut embedder = CallCountingEmbedder {
+            inner: crate::llm::MockLlm::new(256),
+            inference_calls: 0,
+        };
+
+        let query = "synthetic planning notes about quarterly budget review meetings";
+        let expansions = llm::heuristic_orchestrate(query).expansions;
+        assert!(expansions.len() > 5);
+
+        search_internal(query, 5, &store, &mut embedder).unwrap();
+
+        assert_eq!(embedder.inference_calls, 1);
+    }
+
+    #[test]
+    fn test_duplicate_query_variants_are_embedded_once() {
+        let store = Store::open_memory().unwrap();
+        let mut embedder = CallCountingEmbedder {
+            inner: crate::llm::MockLlm::new(256),
+            inference_calls: 0,
+        };
+        let mut seen = Vec::new();
+        struct Probe<'a>(&'a mut CallCountingEmbedder, &'a mut Vec<usize>);
+        impl EmbedModel for Probe<'_> {
+            fn embed_batch(&mut self, t: &[&str]) -> Result<Vec<Vec<f32>>> {
+                self.0.embed_batch(t)
+            }
+            fn embed_one(&mut self, t: &str) -> Result<Vec<f32>> {
+                self.0.embed_one(t)
+            }
+            fn embed_queries(&mut self, t: &[&str]) -> Result<Vec<Vec<f32>>> {
+                self.1.push(t.len());
+                self.0.embed_queries(t)
+            }
+            fn token_count(&self, t: &str) -> usize {
+                self.0.token_count(t)
+            }
+            fn dim(&self) -> usize {
+                self.0.dim()
+            }
+        }
+
+        let mut probe = Probe(&mut embedder, &mut seen);
+        search_internal("Budget budget BUDGET review review", 5, &store, &mut probe).unwrap();
+        assert_eq!(seen, vec![3]);
     }
 }
