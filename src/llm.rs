@@ -1,6 +1,6 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context as _, Result, bail};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -196,6 +196,45 @@ pub trait EmbedModel: Send {
     fn dim(&self) -> usize;
 }
 
+/// Embedding model that can be called from many threads at once through `&self`.
+pub trait SharedEmbedModel: Send + Sync {
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
+    fn embed_one(&self, text: &str) -> Result<Vec<f32>>;
+    fn token_count(&self, text: &str) -> usize;
+    fn dim(&self) -> usize;
+}
+
+/// Cheap-to-clone handle to one loaded [`SharedEmbedModel`].
+///
+/// Every clone embeds against the same model without a lock, so readers do not
+/// queue behind each other or behind a writer holding another handle.
+#[derive(Clone)]
+pub struct SharedEmbed(Arc<dyn SharedEmbedModel>);
+
+impl SharedEmbed {
+    pub fn new(model: impl SharedEmbedModel + 'static) -> Self {
+        Self(Arc::new(model))
+    }
+}
+
+impl EmbedModel for SharedEmbed {
+    fn embed_batch(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        self.0.embed_batch(texts)
+    }
+
+    fn embed_one(&mut self, text: &str) -> Result<Vec<f32>> {
+        self.0.embed_one(text)
+    }
+
+    fn token_count(&self, text: &str) -> usize {
+        self.0.token_count(text)
+    }
+
+    fn dim(&self) -> usize {
+        self.0.dim()
+    }
+}
+
 // Blanket impl: `Box<dyn EmbedModel + Send>` itself implements `EmbedModel`.
 // This lets `Arc<Mutex<Box<dyn EmbedModel + Send>>>` callers pass
 // `&mut *guard` (which is `&mut Box<dyn EmbedModel + Send>`) to any
@@ -277,6 +316,24 @@ impl MockLlm {
             raw.iter_mut().for_each(|x| *x /= norm);
         }
         raw
+    }
+}
+
+impl SharedEmbedModel for MockLlm {
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        Ok(texts.iter().map(|t| self.hash_to_vector(t)).collect())
+    }
+
+    fn embed_one(&self, text: &str) -> Result<Vec<f32>> {
+        Ok(self.hash_to_vector(text))
+    }
+
+    fn token_count(&self, text: &str) -> usize {
+        text.len() / 4 + 1
+    }
+
+    fn dim(&self) -> usize {
+        self.dim
     }
 }
 
@@ -646,6 +703,9 @@ pub struct LlamaEmbed {
 // FlexTokenizer contains only Send types (tokenizers::Tokenizer is Send, shimmytok::Tokenizer is Send).
 // We never store a LlamaContext (which is !Send) — it is created per-call.
 unsafe impl Send for LlamaEmbed {}
+// Safety: LlamaModel is Sync per llama-cpp-2 docs, the tokenizer is only read after load,
+// and every embedding call builds its own LlamaContext, so `&self` calls do not share state.
+unsafe impl Sync for LlamaEmbed {}
 
 impl std::fmt::Debug for LlamaEmbed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -761,8 +821,8 @@ impl LlamaEmbed {
     }
 }
 
-impl EmbedModel for LlamaEmbed {
-    fn embed_batch(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+impl SharedEmbedModel for LlamaEmbed {
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         // Process texts sequentially — llama.cpp context is per-call.
         // Apply document prompt format for indexing (asymmetric models need this).
         texts
@@ -774,7 +834,7 @@ impl EmbedModel for LlamaEmbed {
             .collect()
     }
 
-    fn embed_one(&mut self, text: &str) -> Result<Vec<f32>> {
+    fn embed_one(&self, text: &str) -> Result<Vec<f32>> {
         // Apply query prompt format (asymmetric models like embeddinggemma need this).
         let formatted = self.prompt_format.format_query(text);
         self.embed_text(&formatted)
@@ -786,6 +846,24 @@ impl EmbedModel for LlamaEmbed {
 
     fn dim(&self) -> usize {
         self.dim
+    }
+}
+
+impl EmbedModel for LlamaEmbed {
+    fn embed_batch(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        SharedEmbedModel::embed_batch(&*self, texts)
+    }
+
+    fn embed_one(&mut self, text: &str) -> Result<Vec<f32>> {
+        SharedEmbedModel::embed_one(&*self, text)
+    }
+
+    fn token_count(&self, text: &str) -> usize {
+        SharedEmbedModel::token_count(self, text)
+    }
+
+    fn dim(&self) -> usize {
+        SharedEmbedModel::dim(self)
     }
 }
 
@@ -1249,7 +1327,7 @@ mod tests {
 
     #[test]
     fn test_mock_embed_deterministic() {
-        let mut mock = MockLlm::new(256);
+        let mock = MockLlm::new(256);
         let v1 = mock.embed_one("hello").unwrap();
         let v2 = mock.embed_one("hello").unwrap();
         assert_eq!(v1.len(), 256);
@@ -1258,7 +1336,7 @@ mod tests {
 
     #[test]
     fn test_mock_embed_different_inputs() {
-        let mut mock = MockLlm::new(256);
+        let mock = MockLlm::new(256);
         let v1 = mock.embed_one("hello").unwrap();
         let v2 = mock.embed_one("world").unwrap();
         assert_ne!(v1, v2, "different inputs should produce different vectors");
@@ -1266,7 +1344,7 @@ mod tests {
 
     #[test]
     fn test_mock_embed_batch() {
-        let mut mock = MockLlm::new(256);
+        let mock = MockLlm::new(256);
         let vecs = mock.embed_batch(&["a", "b", "c"]).unwrap();
         assert_eq!(vecs.len(), 3);
         assert!(vecs.iter().all(|v| v.len() == 256));
@@ -1274,7 +1352,7 @@ mod tests {
 
     #[test]
     fn test_mock_embed_normalized() {
-        let mut mock = MockLlm::new(256);
+        let mock = MockLlm::new(256);
         let v = mock.embed_one("test").unwrap();
         let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!(

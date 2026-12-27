@@ -15,10 +15,10 @@ use tokio::sync::Mutex;
 
 use crate::config::Config;
 use crate::context::{self, ContextParams};
-use crate::llm::{EmbedModel, OrchestratorModel, RerankModel};
+use crate::llm::{EmbedModel, OrchestratorModel, RerankModel, SharedEmbed};
 use crate::profile::VaultProfile;
 use crate::search;
-use crate::store::Store;
+use crate::store::{ReadPool, Store};
 use crate::writer::FrontmatterOp;
 
 // ---------------------------------------------------------------------------
@@ -239,6 +239,10 @@ pub type RecentWrites = Arc<Mutex<HashMap<PathBuf, SystemTime>>>;
 pub struct EngraphServer {
     store: Arc<Mutex<Store>>,
     embedder: Arc<Mutex<Box<dyn EmbedModel + Send>>>,
+    /// Lock-free handle to the same loaded model as `embedder`, for read tools.
+    read_embedder: SharedEmbed,
+    /// Read-only connections so read tools never wait on `store` or on each other.
+    read_pool: Arc<ReadPool>,
     vault_path: Arc<PathBuf>,
     profile: Arc<Option<VaultProfile>>,
     #[allow(dead_code)] // Required by rmcp #[tool_router] macro infrastructure
@@ -251,6 +255,37 @@ pub struct EngraphServer {
     recent_writes: RecentWrites,
     /// When true, write/edit/delete MCP tools return an error instead of executing.
     read_only: bool,
+}
+
+impl EngraphServer {
+    /// Run a read on a pooled read-only connection off the async threads.
+    async fn with_read<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&ContextParams<'_>) -> Result<R> + Send + 'static,
+    ) -> Result<R, McpError> {
+        let pool = self.read_pool.clone();
+        let vault_path = self.vault_path.clone();
+        let profile = self.profile.clone();
+        tokio::task::spawn_blocking(move || {
+            pool.with(|store| {
+                let ctx = ContextParams {
+                    store,
+                    vault_path: &vault_path,
+                    profile: profile.as_ref().as_ref(),
+                };
+                f(&ctx)
+            })
+        })
+        .await
+        .map_err(|e| {
+            McpError::new(
+                rmcp::model::ErrorCode::INTERNAL_ERROR,
+                format!("read task failed: {e}"),
+                None::<serde_json::Value>,
+            )
+        })?
+        .map_err(|e| mcp_err(&e))
+    }
 }
 
 fn read_only_err() -> McpError {
@@ -377,6 +412,17 @@ impl EngraphServer {
     )]
     async fn search(&self, params: Parameters<SearchParams>) -> Result<CallToolResult, McpError> {
         let top_n = params.0.top_n.unwrap_or(10);
+        if self.orchestrator.is_none() && self.reranker.is_none() {
+            let query = params.0.query;
+            let mut embedder = self.read_embedder.clone();
+            let output = self
+                .with_read(move |ctx| {
+                    search::search_internal(&query, top_n, ctx.store, &mut embedder)
+                })
+                .await?;
+            return to_json_result(&output.results);
+        }
+
         let store = self.store.lock().await;
         let mut embedder = self.embedder.lock().await;
 
@@ -412,13 +458,10 @@ impl EngraphServer {
         description = "Read a note's full content with metadata, tags, and graph edges. Accepts file path, basename, or #docid."
     )]
     async fn read(&self, params: Parameters<ReadParams>) -> Result<CallToolResult, McpError> {
-        let store = self.store.lock().await;
-        let ctx = ContextParams {
-            store: &store,
-            vault_path: &self.vault_path,
-            profile: self.profile.as_ref().as_ref(),
-        };
-        let note = context::context_read(&ctx, &params.0.file).map_err(|e| mcp_err(&e))?;
+        let file = params.0.file;
+        let note = self
+            .with_read(move |ctx| context::context_read(ctx, &file))
+            .await?;
         to_json_result(&note)
     }
 
@@ -427,22 +470,16 @@ impl EngraphServer {
         description = "List notes filtered by folder prefix and/or tags. Returns paths, docids, tags, and edge counts."
     )]
     async fn list(&self, params: Parameters<ListParams>) -> Result<CallToolResult, McpError> {
-        let store = self.store.lock().await;
-        let ctx = ContextParams {
-            store: &store,
-            vault_path: &self.vault_path,
-            profile: self.profile.as_ref().as_ref(),
-        };
         let tags = params.0.tags.unwrap_or_default();
         let limit = params.0.limit.unwrap_or(20);
-        let items = context::context_list(
-            &ctx,
-            params.0.folder.as_deref(),
-            &tags,
-            params.0.created_by.as_deref(),
-            limit,
-        )
-        .map_err(|e| mcp_err(&e))?;
+        let ListParams {
+            folder, created_by, ..
+        } = params.0;
+        let items = self
+            .with_read(move |ctx| {
+                context::context_list(ctx, folder.as_deref(), &tags, created_by.as_deref(), limit)
+            })
+            .await?;
         to_json_result(&items)
     }
 
@@ -451,13 +488,7 @@ impl EngraphServer {
         description = "Vault structure overview: folders, tags, file counts, recent files. Use to orient before deeper queries."
     )]
     async fn vault_map(&self) -> Result<CallToolResult, McpError> {
-        let store = self.store.lock().await;
-        let ctx = ContextParams {
-            store: &store,
-            vault_path: &self.vault_path,
-            profile: self.profile.as_ref().as_ref(),
-        };
-        let map = context::vault_map(&ctx).map_err(|e| mcp_err(&e))?;
+        let map = self.with_read(context::vault_map).await?;
         to_json_result(&map)
     }
 
@@ -466,13 +497,10 @@ impl EngraphServer {
         description = "Person context bundle: their note, mentions across the vault, and graph connections."
     )]
     async fn who(&self, params: Parameters<WhoParams>) -> Result<CallToolResult, McpError> {
-        let store = self.store.lock().await;
-        let ctx = ContextParams {
-            store: &store,
-            vault_path: &self.vault_path,
-            profile: self.profile.as_ref().as_ref(),
-        };
-        let person = context::context_who(&ctx, &params.0.name).map_err(|e| mcp_err(&e))?;
+        let name = params.0.name;
+        let person = self
+            .with_read(move |ctx| context::context_who(ctx, &name))
+            .await?;
         to_json_result(&person)
     }
 
@@ -481,13 +509,10 @@ impl EngraphServer {
         description = "Project context bundle: project note, child notes, active tasks, team members, and recent daily mentions."
     )]
     async fn project(&self, params: Parameters<ProjectParams>) -> Result<CallToolResult, McpError> {
-        let store = self.store.lock().await;
-        let ctx = ContextParams {
-            store: &store,
-            vault_path: &self.vault_path,
-            profile: self.profile.as_ref().as_ref(),
-        };
-        let proj = context::context_project(&ctx, &params.0.name).map_err(|e| mcp_err(&e))?;
+        let name = params.0.name;
+        let proj = self
+            .with_read(move |ctx| context::context_project(ctx, &name))
+            .await?;
         to_json_result(&proj)
     }
 
@@ -500,16 +525,13 @@ impl EngraphServer {
         params: Parameters<ContextToolParams>,
     ) -> Result<CallToolResult, McpError> {
         let budget = params.0.budget.unwrap_or(32000);
-        let store = self.store.lock().await;
-        let mut embedder = self.embedder.lock().await;
-        let ctx = ContextParams {
-            store: &store,
-            vault_path: &self.vault_path,
-            profile: self.profile.as_ref().as_ref(),
-        };
-        let bundle =
-            context::context_topic_with_search(&ctx, &params.0.topic, budget, &mut *embedder)
-                .map_err(|e| mcp_err(&e))?;
+        let topic = params.0.topic;
+        let mut embedder = self.read_embedder.clone();
+        let bundle = self
+            .with_read(move |ctx| {
+                context::context_topic_with_search(ctx, &topic, budget, &mut embedder)
+            })
+            .await?;
         to_json_result(&bundle)
     }
 
@@ -654,10 +676,10 @@ impl EngraphServer {
         &self,
         params: Parameters<ReadSectionParams>,
     ) -> Result<CallToolResult, McpError> {
-        let store = self.store.lock().await;
-        let result =
-            context::read_section(&store, &self.vault_path, &params.0.file, &params.0.heading)
-                .map_err(|e| mcp_err(&e))?;
+        let ReadSectionParams { file, heading } = params.0;
+        let result = self
+            .with_read(move |ctx| context::read_section(ctx.store, ctx.vault_path, &file, &heading))
+            .await?;
         to_json_result(&result)
     }
 
@@ -666,14 +688,15 @@ impl EngraphServer {
         description = "Vault health report: orphans, broken links, stale notes, tag hygiene, index freshness."
     )]
     async fn health(&self, _params: Parameters<HealthParams>) -> Result<CallToolResult, McpError> {
-        let store = self.store.lock().await;
-        let profile_ref = self.profile.as_ref().as_ref();
-        let config = crate::health::HealthConfig {
-            daily_folder: profile_ref.and_then(|p| p.structure.folders.daily.clone()),
-            inbox_folder: profile_ref.and_then(|p| p.structure.folders.inbox.clone()),
-        };
-        let report =
-            crate::health::generate_health_report(&store, &config).map_err(|e| mcp_err(&e))?;
+        let report = self
+            .with_read(|ctx| {
+                let config = crate::health::HealthConfig {
+                    daily_folder: ctx.profile.and_then(|p| p.structure.folders.daily.clone()),
+                    inbox_folder: ctx.profile.and_then(|p| p.structure.folders.inbox.clone()),
+                };
+                crate::health::generate_health_report(ctx.store, &config)
+            })
+            .await?;
         to_json_result(&report)
     }
 
@@ -901,10 +924,12 @@ impl EngraphServer {
         description = "Returns compact user identity and current context. Call at session start for instant context. L0 = static identity (~50 tokens), L1 = dynamic state (~120 tokens)."
     )]
     async fn identity(&self) -> Result<CallToolResult, McpError> {
-        let store = self.store.lock().await;
-        let config = crate::config::Config::load().unwrap_or_default();
-        let block =
-            crate::identity::format_identity_block(&config, &store).map_err(|e| mcp_err(&e))?;
+        let block = self
+            .with_read(|ctx| {
+                let config = crate::config::Config::load().unwrap_or_default();
+                crate::identity::format_identity_block(&config, ctx.store)
+            })
+            .await?;
         Ok(CallToolResult::success(vec![Content::text(block)]))
     }
 
@@ -997,7 +1022,7 @@ pub async fn run_serve(
 
     let store = Store::open(&db_path)?;
     let config = Config::load()?;
-    let embedder = crate::llm::LlamaEmbed::new(&models_dir, &config)?;
+    let read_embedder = SharedEmbed::new(crate::llm::LlamaEmbed::new(&models_dir, &config)?);
 
     let vault_path_str = store.get_meta("vault_path")?.ok_or_else(|| {
         anyhow::anyhow!("No vault path in index. Run 'engraph index <path>' first.")
@@ -1051,8 +1076,11 @@ pub async fn run_serve(
     };
 
     let store_arc = Arc::new(Mutex::new(store));
-    let embedder_arc: Arc<Mutex<Box<dyn EmbedModel + Send>>> =
-        Arc::new(Mutex::new(Box::new(embedder) as Box<dyn EmbedModel + Send>));
+    let embedder_arc: Arc<Mutex<Box<dyn EmbedModel + Send>>> = Arc::new(Mutex::new(Box::new(
+        read_embedder.clone(),
+    )
+        as Box<dyn EmbedModel + Send>));
+    let read_pool = Arc::new(ReadPool::new(&db_path));
     let vault_path_arc = Arc::new(vault_path);
     let profile_arc = Arc::new(profile);
     let recent_writes: RecentWrites = Arc::new(Mutex::new(HashMap::new()));
@@ -1093,6 +1121,8 @@ pub async fn run_serve(
     let server = EngraphServer {
         store: store_arc,
         embedder: embedder_arc,
+        read_embedder,
+        read_pool,
         vault_path: vault_path_arc,
         profile: profile_arc,
         tool_router: EngraphServer::tool_router(),
@@ -1216,5 +1246,61 @@ mod tests {
             result.is_err(),
             "unknown op variant should fail deserialization"
         );
+    }
+
+    fn test_server(dir: &Path) -> EngraphServer {
+        let db_path = dir.join("engraph.db");
+        let store = Store::open(&db_path).unwrap();
+        let model = SharedEmbed::new(crate::llm::MockLlm::new(256));
+        EngraphServer {
+            store: Arc::new(Mutex::new(store)),
+            embedder: Arc::new(Mutex::new(Box::new(model.clone()))),
+            read_embedder: model,
+            read_pool: Arc::new(ReadPool::new(&db_path)),
+            vault_path: Arc::new(dir.to_path_buf()),
+            profile: Arc::new(None),
+            tool_router: EngraphServer::tool_router(),
+            orchestrator: None,
+            reranker: None,
+            recent_writes: Arc::new(Mutex::new(HashMap::new())),
+            read_only: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn read_tools_do_not_wait_behind_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = test_server(dir.path());
+
+        let write_store = server.store.lock().await;
+        let _write_embedder = server.embedder.lock().await;
+        write_store.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let reads = async {
+            let search = |q: &str| {
+                server.search(Parameters(SearchParams {
+                    query: q.to_string(),
+                    top_n: Some(5),
+                }))
+            };
+            tokio::join!(
+                search("alpha"),
+                search("beta gamma"),
+                server.vault_map(),
+                server.list(Parameters(ListParams {
+                    folder: None,
+                    tags: None,
+                    created_by: None,
+                    limit: None,
+                })),
+                server.health(Parameters(HealthParams {})),
+            )
+        };
+        let (a, b, c, d, e) = tokio::time::timeout(std::time::Duration::from_secs(4), reads)
+            .await
+            .expect("read tools blocked behind the write lock");
+
+        assert!(a.is_ok() && b.is_ok() && c.is_ok() && d.is_ok() && e.is_ok());
+        write_store.conn().execute_batch("ROLLBACK").unwrap();
     }
 }
