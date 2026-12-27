@@ -318,10 +318,31 @@ pub fn build_people_edges(
     Ok(())
 }
 
+fn extract_created_by(frontmatter: &str) -> Option<String> {
+    frontmatter.lines().find_map(|line| {
+        let val = line.trim().strip_prefix("created_by:")?;
+        let val = val.trim().trim_matches('"').trim_matches('\'');
+        (!val.is_empty()).then(|| val.to_string())
+    })
+}
+
+fn disk_mtime(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// Process a single file: chunk, embed, and store in a single transaction.
 ///
 /// This is the self-contained per-file indexing unit. If the file already exists
 /// in the store, old entries (vec, FTS, file record) are cleaned up first.
+///
+/// When the stored content hash matches and the stored record is complete (it
+/// has chunks, and its note date and creator match the content), embedding is
+/// skipped and only the stored mtime is refreshed.
 pub fn index_file(
     rel_path: &str,
     content: &str,
@@ -334,11 +355,19 @@ pub fn index_file(
     if let Some(record) = store.get_file(rel_path)?
         && record.content_hash == content_hash
     {
-        return Ok(IndexFileResult {
-            file_id: record.id,
-            total_chunks: store.get_vector_ids_for_file(record.id)?.len(),
-            docid: record.docid.unwrap_or_else(|| generate_docid(rel_path)),
-        });
+        let vector_ids = store.get_vector_ids_for_file(record.id)?;
+        let (frontmatter, _body) = crate::writer::split_frontmatter(content);
+        let complete = !vector_ids.is_empty()
+            && record.note_date == crate::temporal::extract_note_date(&frontmatter, rel_path)
+            && record.created_by == extract_created_by(&frontmatter);
+        if complete {
+            store.update_file_mtime(rel_path, disk_mtime(&vault_path.join(rel_path)))?;
+            return Ok(IndexFileResult {
+                file_id: record.id,
+                total_chunks: vector_ids.len(),
+                docid: record.docid.unwrap_or_else(|| generate_docid(rel_path)),
+            });
+        }
     }
 
     index_file_unconditional(
@@ -378,16 +407,7 @@ fn index_file_unconditional(
 
     // Extract created_by from frontmatter
     let (frontmatter, _body) = crate::writer::split_frontmatter(content);
-    let created_by: Option<String> = frontmatter.lines().find_map(|line| {
-        let trimmed = line.trim();
-        if let Some(val) = trimmed.strip_prefix("created_by:") {
-            let val = val.trim().trim_matches('"').trim_matches('\'');
-            if !val.is_empty() {
-                return Some(val.to_string());
-            }
-        }
-        None
-    });
+    let created_by = extract_created_by(&frontmatter);
 
     // Extract note_date from frontmatter or filename
     let note_date = crate::temporal::extract_note_date(&frontmatter, rel_path);
@@ -405,12 +425,7 @@ fn index_file_unconditional(
     }
 
     // 3. Compute mtime
-    let mtime = std::fs::metadata(vault_path.join(rel_path))
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let mtime = disk_mtime(&vault_path.join(rel_path));
 
     let docid = generate_docid(rel_path);
 
@@ -1271,6 +1286,138 @@ mod tests {
         )
         .unwrap();
         assert!(embedder.embedded_texts > embedded_after_first);
+    }
+
+    fn counting_embedder() -> CountingEmbedder {
+        CountingEmbedder {
+            inner: crate::llm::MockLlm::new(256),
+            embedded_texts: 0,
+        }
+    }
+
+    #[test]
+    fn test_index_file_restores_chunks_for_bare_record_with_same_hash() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let content = "# Note\nSynthetic content for a moved note.";
+        write_file(root, "moved.md", content);
+
+        let store = Store::open_memory().unwrap();
+        let config = Config::default();
+        let mut embedder = counting_embedder();
+
+        let file_id = store
+            .insert_file("moved.md", "hash-a", 0, &[], "mov123", None, None)
+            .unwrap();
+        assert!(store.get_vector_ids_for_file(file_id).unwrap().is_empty());
+
+        let result = index_file(
+            "moved.md",
+            content,
+            "hash-a",
+            &store,
+            &mut embedder,
+            root,
+            &config,
+        )
+        .unwrap();
+
+        assert!(embedder.embedded_texts > 0);
+        assert!(result.total_chunks > 0);
+        let record = store.get_file("moved.md").unwrap().unwrap();
+        assert!(!store.get_vector_ids_for_file(record.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_index_file_skip_refreshes_stored_mtime() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let content = "# Note\nSynthetic content for the touch test.";
+        write_file(root, "touched.md", content);
+
+        let store = Store::open_memory().unwrap();
+        let config = Config::default();
+        let mut embedder = counting_embedder();
+
+        index_file(
+            "touched.md",
+            content,
+            "hash-a",
+            &store,
+            &mut embedder,
+            root,
+            &config,
+        )
+        .unwrap();
+        let embedded = embedder.embedded_texts;
+        store.update_file_mtime("touched.md", 1).unwrap();
+
+        index_file(
+            "touched.md",
+            content,
+            "hash-a",
+            &store,
+            &mut embedder,
+            root,
+            &config,
+        )
+        .unwrap();
+
+        assert_eq!(embedder.embedded_texts, embedded);
+        let stored = store.get_file("touched.md").unwrap().unwrap().mtime;
+        assert_eq!(stored, disk_mtime(&root.join("touched.md")));
+        assert_ne!(stored, 1);
+    }
+
+    #[test]
+    fn test_index_file_keeps_note_date_after_metadata_only_update() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let content = "---\ndate: 2026-03-25\n---\n\n# Note\nSynthetic dated content.";
+        write_file(root, "dated.md", content);
+
+        let store = Store::open_memory().unwrap();
+        let config = Config::default();
+        let mut embedder = counting_embedder();
+
+        index_file(
+            "dated.md",
+            content,
+            "hash-a",
+            &store,
+            &mut embedder,
+            root,
+            &config,
+        )
+        .unwrap();
+        let original = store.get_file("dated.md").unwrap().unwrap();
+        assert!(original.note_date.is_some());
+
+        store
+            .insert_file(
+                "dated.md",
+                "hash-b",
+                original.mtime,
+                &original.tags,
+                "dat123",
+                original.created_by.as_deref(),
+                None,
+            )
+            .unwrap();
+
+        index_file(
+            "dated.md",
+            content,
+            "hash-b",
+            &store,
+            &mut embedder,
+            root,
+            &config,
+        )
+        .unwrap();
+
+        let after = store.get_file("dated.md").unwrap().unwrap();
+        assert_eq!(after.note_date, original.note_date);
     }
 
     #[test]
