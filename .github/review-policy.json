@@ -1,0 +1,22 @@
+{
+  "land_allow": [
+    "src/*",
+    "skills/*",
+    "examples/*",
+    "assets/*",
+    "tests/*",
+    "CLAUDE.md",
+    "CONTRIBUTING.md",
+    "CHANGELOG.md",
+    "README.md"
+  ],
+  "owner_only": [
+    "src/http.rs",
+    "src/openapi.rs",
+    "src/serve.rs",
+    "src/config.rs",
+    "src/main.rs",
+    "src/obsidian.rs",
+    ".github/workflows/release.yml"
+  ]
+}
