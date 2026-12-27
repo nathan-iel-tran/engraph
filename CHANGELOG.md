@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Fixed
+- **Chunker overlap crawl** — `smart_chunk` only steps back by the overlap window when the chunk just emitted is larger than that window. Previously a break point inside the window made the start advance one byte per step, so a ~14 KB note with one heading produced over 300 near-duplicate chunks. Ported from [devwhodevs/engraph#41](https://github.com/devwhodevs/engraph/pull/41) by @jdubdevs.
 - **clippy `chunks_exact_to_as_chunks`** — `store.rs` now uses `<[T]>::as_chunks` instead of `chunks_exact`, so `cargo clippy -- -D warnings` passes on current stable.
 
 ### Changed
