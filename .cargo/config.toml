@@ -1,0 +1,2 @@
+[env]
+CMAKE_DISABLE_FIND_PACKAGE_OpenSSL = "ON"
