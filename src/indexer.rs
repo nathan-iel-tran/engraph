@@ -1159,4 +1159,132 @@ mod tests {
         assert_eq!(mentions.len(), 1);
         assert_eq!(mentions[0].0, person);
     }
+
+    type Snapshot = (
+        String,
+        usize,
+        Vec<Vec<f32>>,
+        Vec<String>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    );
+
+    fn snapshot(store: &Store, rel: &str) -> Snapshot {
+        let record = store.get_file(rel).unwrap().unwrap();
+        let chunks = store.get_chunks_by_file(record.id).unwrap().len();
+        let vectors = store.get_chunk_vectors_for_file(record.id).unwrap();
+        (
+            record.content_hash,
+            chunks,
+            vectors,
+            record.tags,
+            record.note_date,
+            record.created_by,
+            record.docid,
+        )
+    }
+
+    fn index_from_disk(store: &Store, root: &Path, rel: &str) {
+        let full = root.join(rel);
+        let content = std::fs::read_to_string(&full).unwrap();
+        let hash = compute_file_hash(&full).unwrap();
+        let mut embedder = crate::llm::MockLlm::new(256);
+        index_file(
+            rel,
+            &content,
+            &hash,
+            store,
+            &mut embedder,
+            root,
+            &Config::default(),
+        )
+        .unwrap();
+    }
+
+    const WRITER_NOTE: &str = "---\ndate: 2026-03-25\ncreated_by: agent-a\ntags:\n  - rust\n---\n\n# Note\nSynthetic content for the writer round-trip tests.";
+
+    fn assert_reindex_matches_fresh(root: &Path, store: &Store, rel: &str) {
+        index_from_disk(store, root, rel);
+        let fresh = Store::open_memory().unwrap();
+        index_from_disk(&fresh, root, rel);
+        assert_eq!(snapshot(store, rel), snapshot(&fresh, rel));
+    }
+
+    fn indexed_writer_note(root: &Path) -> Store {
+        write_file(root, "Notes/note.md", WRITER_NOTE);
+        let store = Store::open_memory().unwrap();
+        index_from_disk(&store, root, "Notes/note.md");
+        store
+    }
+
+    #[test]
+    fn test_reindex_after_move_note_matches_fresh_index() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let store = indexed_writer_note(root);
+
+        crate::writer::move_note("Notes/note.md", "Projects", &store, root).unwrap();
+
+        assert_reindex_matches_fresh(root, &store, "Projects/note.md");
+    }
+
+    #[test]
+    fn test_reindex_after_soft_delete_matches_fresh_index() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let store = indexed_writer_note(root);
+
+        crate::writer::delete_note(
+            &store,
+            root,
+            "Notes/note.md",
+            crate::writer::DeleteMode::Soft,
+            "Archive",
+        )
+        .unwrap();
+
+        assert_reindex_matches_fresh(root, &store, "Archive/note.md");
+    }
+
+    #[test]
+    fn test_reindex_after_update_metadata_matches_fresh_index() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let store = indexed_writer_note(root);
+
+        crate::writer::update_metadata(
+            crate::writer::UpdateMetadataInput {
+                file: "Notes/note.md".to_string(),
+                tags: Some(vec!["rust".to_string(), "extra".to_string()]),
+                aliases: None,
+                modified_by: "agent-b".to_string(),
+            },
+            &store,
+            root,
+        )
+        .unwrap();
+
+        assert_reindex_matches_fresh(root, &store, "Notes/note.md");
+    }
+
+    #[test]
+    fn test_reindex_after_edit_frontmatter_matches_fresh_index() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let store = indexed_writer_note(root);
+
+        crate::writer::edit_frontmatter(
+            &store,
+            root,
+            &crate::writer::EditFrontmatterInput {
+                file: "Notes/note.md".to_string(),
+                operations: vec![crate::writer::FrontmatterOp::AddTag("extra".to_string())],
+                modified_by: "agent-b".to_string(),
+            },
+        )
+        .unwrap();
+
+        assert_reindex_matches_fresh(root, &store, "Notes/note.md");
+    }
 }
