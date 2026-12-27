@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- **`index_file` skips unchanged content** — when the stored `content_hash` equals the incoming one, the file is not re-chunked, re-embedded or rewritten, and the existing file id, chunk count and docid are returned. A file touched without edits no longer pays a full re-embed. Notes chunked by an older chunker keep their chunks until their content changes or the index is rebuilt.
+
 ## v1.6.1 — Patch Release (2026-04-21)
 
 ### Fixed

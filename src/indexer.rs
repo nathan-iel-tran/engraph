@@ -331,6 +331,16 @@ pub fn index_file(
     vault_path: &Path,
     config: &Config,
 ) -> Result<IndexFileResult> {
+    if let Some(record) = store.get_file(rel_path)?
+        && record.content_hash == content_hash
+    {
+        return Ok(IndexFileResult {
+            file_id: record.id,
+            total_chunks: store.get_vector_ids_for_file(record.id)?.len(),
+            docid: record.docid.unwrap_or_else(|| generate_docid(rel_path)),
+        });
+    }
+
     let max_tokens = 512;
     let overlap_tokens = 50;
 
@@ -1158,5 +1168,83 @@ mod tests {
         let mentions = store.get_outgoing(note, Some("mention")).unwrap();
         assert_eq!(mentions.len(), 1);
         assert_eq!(mentions[0].0, person);
+    }
+
+    struct CountingEmbedder {
+        inner: crate::llm::MockLlm,
+        embedded_texts: usize,
+    }
+
+    impl EmbedModel for CountingEmbedder {
+        fn embed_batch(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            self.embedded_texts += texts.len();
+            self.inner.embed_batch(texts)
+        }
+
+        fn token_count(&self, text: &str) -> usize {
+            self.inner.token_count(text)
+        }
+
+        fn dim(&self) -> usize {
+            self.inner.dim()
+        }
+    }
+
+    #[test]
+    fn test_index_file_skips_unchanged_content() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let content = "# Note\nSome synthetic content for the unchanged-file test.";
+        write_file(root, "note.md", content);
+
+        let store = Store::open_memory().unwrap();
+        let config = Config::default();
+        let mut embedder = CountingEmbedder {
+            inner: crate::llm::MockLlm::new(256),
+            embedded_texts: 0,
+        };
+
+        let first = index_file(
+            "note.md",
+            content,
+            "hash-a",
+            &store,
+            &mut embedder,
+            root,
+            &config,
+        )
+        .unwrap();
+        let embedded_after_first = embedder.embedded_texts;
+        assert!(embedded_after_first > 0);
+
+        write_file(root, "note.md", content);
+        let second = index_file(
+            "note.md",
+            content,
+            "hash-a",
+            &store,
+            &mut embedder,
+            root,
+            &config,
+        )
+        .unwrap();
+
+        assert_eq!(embedder.embedded_texts, embedded_after_first);
+        assert_eq!(second.file_id, first.file_id);
+        assert_eq!(second.total_chunks, first.total_chunks);
+        assert_eq!(second.docid, first.docid);
+
+        let changed = "# Note\nDifferent synthetic content.";
+        index_file(
+            "note.md",
+            changed,
+            "hash-b",
+            &store,
+            &mut embedder,
+            root,
+            &config,
+        )
+        .unwrap();
+        assert!(embedder.embedded_texts > embedded_after_first);
     }
 }
