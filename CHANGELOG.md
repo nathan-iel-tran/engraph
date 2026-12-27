@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Chunker overlap crawl** — `smart_chunk` only steps back by the overlap window when the chunk just emitted is larger than that window. Previously a break point inside the window made the start advance one byte per step, so a ~14 KB note with one heading produced over 300 near-duplicate chunks. Ported from [devwhodevs/engraph#41](https://github.com/devwhodevs/engraph/pull/41) by @jdubdevs.
+
 ## v1.6.1 — Patch Release (2026-04-21)
 
 ### Fixed

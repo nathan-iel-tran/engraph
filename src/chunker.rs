@@ -296,12 +296,11 @@ pub fn smart_chunk(content: &str, target_tokens: usize, overlap_pct: usize) -> V
             });
         }
 
-        // Move start forward, applying overlap
         if cut_offset >= content.len() {
             break;
         }
-        start_offset = if overlap_chars > 0 && cut_offset > overlap_chars {
-            (cut_offset - overlap_chars).max(start_offset + 1)
+        start_offset = if overlap_chars > 0 && cut_offset > start_offset + overlap_chars {
+            cut_offset - overlap_chars
         } else {
             cut_offset
         };
@@ -694,6 +693,57 @@ mod tests {
         for c in &chunks {
             assert!(!c.snippet.is_empty());
         }
+    }
+
+    #[test]
+    fn test_smart_chunk_no_overlap_crawl() {
+        let mut content = String::new();
+        content.push_str("# Title\n\n");
+        for i in 0..40 {
+            content.push_str(&format!(
+                "## Section {i}\nA moderate paragraph of prose for section {i} that carries \
+                 real content but is shorter than the target chunk size, so the following \
+                 heading falls inside the overlap window.\n\n"
+            ));
+        }
+        let chunks = smart_chunk(&content, 512, 15);
+        assert!(
+            chunks.len() < 40,
+            "overlap-crawl regression: expected a bounded chunk count, got {}",
+            chunks.len()
+        );
+        for c in &chunks {
+            assert!(
+                c.text.len() > 20,
+                "degenerate micro-chunk produced ({} chars): {:?}",
+                c.text.len(),
+                c.text
+            );
+        }
+    }
+
+    #[test]
+    fn test_smart_chunk_prose_note_bounded() {
+        let mut content = String::new();
+        let mut i = 0;
+        while content.len() < 14_000 {
+            if i == 6 {
+                content.push_str("# Part two\n\n");
+            }
+            content.push_str(&format!(
+                "Paragraph {i} of a synthetic note. It describes an invented project with \
+                 several sentences of plain prose, so that the chunker sees ordinary text \
+                 without headings. Each paragraph runs a few hundred characters and ends \
+                 with a blank line, which is the only break point on offer here.\n\n"
+            ));
+            i += 1;
+        }
+        let chunks = smart_chunk(&content, 512, 15);
+        assert!(
+            chunks.len() <= 10,
+            "expected at most 10 chunks for ~14 KB of prose, got {}",
+            chunks.len()
+        );
     }
 
     #[test]
