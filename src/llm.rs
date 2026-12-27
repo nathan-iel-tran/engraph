@@ -624,9 +624,13 @@ fn load_tokenizer_for_model(uri: &HfModelUri, models_dir: &Path) -> Result<FlexT
                 return None;
             }
             tracing::info!("loading tokenizer from GGUF: {}", model_path.display());
-            shimmytok::Tokenizer::from_gguf_file(&model_path)
-                .map(|tok| FlexTokenizer::Gguf(Box::new(tok)))
-                .ok()
+            match shimmytok::Tokenizer::from_gguf_file(&model_path) {
+                Ok(tok) => Some(FlexTokenizer::Gguf(Box::new(tok))),
+                Err(e) => {
+                    tracing::warn!("loading tokenizer from GGUF metadata failed: {e}");
+                    None
+                }
+            }
         },
         || {
             download_external_tokenizer(uri, models_dir)
@@ -864,6 +868,7 @@ impl LlamaEmbed {
     /// `MAX_BATCH_TOKENS` tokens instead of creating a context per text.
     fn embed_texts(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         const MAX_BATCH_TOKENS: usize = 2048;
+        const MAX_BATCH_SEQUENCES: usize = 256;
 
         let mut tokenized = Vec::with_capacity(texts.len());
         for text in texts {
@@ -877,18 +882,11 @@ impl LlamaEmbed {
             tokenized.push(tokens);
         }
 
+        let lengths: Vec<usize> = tokenized.iter().map(|t| t.len()).collect();
         let mut out = Vec::with_capacity(texts.len());
-        let mut start = 0;
-        while start < tokenized.len() {
-            let mut end = start;
-            let mut total = 0;
-            while end < tokenized.len()
-                && (end == start || total + tokenized[end].len() <= MAX_BATCH_TOKENS)
-            {
-                total += tokenized[end].len();
-                end += 1;
-            }
-            let group = &tokenized[start..end];
+        for range in batch_ranges(&lengths, MAX_BATCH_TOKENS, MAX_BATCH_SEQUENCES) {
+            let total: usize = lengths[range.clone()].iter().sum();
+            let group = &tokenized[range];
             let longest = group.iter().map(|t| t.len()).max().unwrap_or(0);
 
             let ctx_params = LlamaContextParams::default()
@@ -919,10 +917,34 @@ impl LlamaEmbed {
                     .map_err(|e| anyhow::anyhow!("getting embeddings: {e}"))?;
                 out.push(self.finish_embedding(embeddings));
             }
-            start = end;
         }
         Ok(out)
     }
+}
+
+/// Split item lengths into consecutive groups holding at most `max_tokens`
+/// tokens and `max_sequences` items; an item over the token cap gets its own group.
+fn batch_ranges(
+    lengths: &[usize],
+    max_tokens: usize,
+    max_sequences: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < lengths.len() {
+        let mut end = start;
+        let mut total = 0;
+        while end < lengths.len()
+            && end - start < max_sequences
+            && (end == start || total + lengths[end] <= max_tokens)
+        {
+            total += lengths[end];
+            end += 1;
+        }
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
 }
 
 impl SharedEmbedModel for LlamaEmbed {
@@ -1825,5 +1847,23 @@ mod tests {
             first_tokenizer(|| None, || None, || Some("download")),
             Some("download")
         );
+    }
+
+    #[test]
+    fn test_batch_ranges_caps_tokens_and_sequences() {
+        assert_eq!(
+            batch_ranges(&[], 10, 3),
+            Vec::<std::ops::Range<usize>>::new()
+        );
+        assert_eq!(batch_ranges(&[4, 4, 4], 10, 8), vec![0..2, 2..3]);
+        assert_eq!(
+            batch_ranges(&[1, 1, 1, 1, 1], 100, 2),
+            vec![0..2, 2..4, 4..5]
+        );
+        assert_eq!(batch_ranges(&[50, 2], 10, 8), vec![0..1, 1..2]);
+        let many = vec![1usize; 600];
+        let ranges = batch_ranges(&many, 2048, 256);
+        assert!(ranges.iter().all(|r| r.len() <= 256));
+        assert_eq!(ranges.iter().map(|r| r.len()).sum::<usize>(), 600);
     }
 }

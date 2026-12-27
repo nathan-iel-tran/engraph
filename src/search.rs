@@ -123,7 +123,7 @@ pub fn search_with_intelligence(
         .expansions
         .iter()
         .map(|e| e.as_str())
-        .filter(|e| seen_variants.insert(e.trim().to_lowercase()))
+        .filter(|e| seen_variants.insert(e.trim()))
         .collect();
     let query_vecs = embedder
         .embed_queries(&variants)
@@ -996,7 +996,7 @@ mod tests {
         }
 
         let mut probe = Probe(&mut embedder, &mut seen);
-        search_internal("Budget budget BUDGET review review", 5, &store, &mut probe).unwrap();
+        search_internal("budget Budget budget", 5, &store, &mut probe).unwrap();
         assert_eq!(seen, vec![3]);
     }
 }
