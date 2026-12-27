@@ -167,6 +167,9 @@ impl ReadPool {
     }
 
     /// Run `f` on a pooled read-only connection, opening one if none is idle.
+    ///
+    /// `f` runs inside one read transaction, so every query in it sees the same
+    /// committed snapshot even if the writer commits meanwhile.
     pub fn with<R>(&self, f: impl FnOnce(&Store) -> Result<R>) -> Result<R> {
         let pooled = self
             .idle
@@ -177,7 +180,15 @@ impl ReadPool {
             Some(store) => store,
             None => Store::open_read_only(&self.path)?,
         };
+        store
+            .conn
+            .execute_batch("BEGIN DEFERRED")
+            .context("failed to begin read snapshot")?;
         let result = f(&store);
+        store
+            .conn
+            .execute_batch("ROLLBACK")
+            .context("failed to end read snapshot")?;
         let mut idle = self
             .idle
             .lock()
@@ -3818,5 +3829,35 @@ mod tests {
                 .insert_file("x.md", "h", 1, &[], "ccc333", None, None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_read_pool_call_sees_one_snapshot_across_a_writer_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("snapshot.db");
+        let writer = Store::open(&db_path).unwrap();
+        writer
+            .insert_file("old.md", "h1", 1, &[], "aaa111", None, None)
+            .unwrap();
+
+        let pool = ReadPool::new(&db_path);
+        let (before, after) = pool
+            .with(|store| {
+                let before = store.get_file("old.md")?.is_some();
+                let record = writer.get_file("old.md")?.unwrap();
+                writer.delete_file(record.id)?;
+                writer.insert_file("new.md", "h2", 1, &[], "bbb222", None, None)?;
+                let after = store.get_file("old.md")?.is_some();
+                Ok((before, after))
+            })
+            .unwrap();
+        assert!(before && after);
+
+        let fresh = pool
+            .with(|store| {
+                Ok(store.get_file("old.md")?.is_none() && store.get_file("new.md")?.is_some())
+            })
+            .unwrap();
+        assert!(fresh);
     }
 }
