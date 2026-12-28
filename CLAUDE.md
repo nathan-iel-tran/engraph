@@ -90,7 +90,7 @@ Single vault only. Re-indexing a different vault path triggers a confirmation pr
 
 ## CI/CD
 
-- CI: `cargo fmt --check` + `cargo clippy -- -D warnings` + `cargo test --lib` + `cargo test --tests --no-run` on macOS + Ubuntu. Ubuntu step installs CMake.
+- CI: one `check` job on macos-26-intel + ubuntu-latest (on push to main and pull_request; superseded PR runs cancelled). Steps: `Swatinem/rust-cache`, `cmake --version`, `cargo test --lib`, `cargo test --tests --no-run` on both; `cargo fmt --check` + `cargo clippy -- -D warnings` on ubuntu-latest only. No CMake install (preinstalled).
 - Release: native builds on macOS arm64 (macos-14) + Linux x86_64 (ubuntu-latest). Triggered by `v*` tags
 - Homebrew: `devwhodevs/homebrew-tap` — formula builds from source tarball. Depends on `cmake` + `rust`.
 
