@@ -20,6 +20,8 @@
 ### CI
 - **chore-2: macOS check on `macos-26-intel`** — the `check` matrix moves from `macos-latest` (GitHub's capacity-starved arm64 pool, where jobs queued 15 min and were cancelled) to the Intel hosted runner, which acquires a runner in seconds.
 
+- **chore-3: faster PR checks** — `check` caches cargo builds with `Swatinem/rust-cache`, runs `cargo fmt --check` and `cargo clippy` only on ubuntu-latest (macOS keeps the tests), no longer installs CMake on Ubuntu (preinstalled on the runner image), and cancels superseded pull_request runs.
+
 ## v1.6.1 — Patch Release (2026-04-21)
 
 ### Fixed
