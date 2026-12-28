@@ -22,6 +22,8 @@
 
 - **chore-3: faster PR checks** — `check` caches cargo builds with `Swatinem/rust-cache`, runs `cargo fmt --check` and `cargo clippy` only on ubuntu-latest (macOS keeps the tests), no longer installs CMake on Ubuntu (preinstalled on the runner image), and cancels superseded pull_request runs (pushes to main are never cancelled).
 
+- **docs-4: CLAUDE.md CI bullet matches `ci.yml`** — fmt/clippy on ubuntu only, rust-cache, no CMake install.
+
 ## v1.6.1 — Patch Release (2026-04-21)
 
 ### Fixed
