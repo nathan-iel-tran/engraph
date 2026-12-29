@@ -1,0 +1,1 @@
+**Changelog fragments** — PRs add `changelog.d/<type-N>.md` instead of editing `CHANGELOG.md`; `scripts/changelog.sh` (next, check, compile into Added/Fixed/Changed) and CI steps that validate fragments and reject PRs touching `CHANGELOG.md`, so parallel PRs stop conflicting.
