@@ -91,6 +91,7 @@ Single vault only. Re-indexing a different vault path triggers a confirmation pr
 ## CI/CD
 
 - CI: `cargo fmt --check` + `cargo clippy -- -D warnings` + `cargo test --lib` + `cargo test --tests --no-run` on macOS + Ubuntu. Ubuntu step installs CMake.
+- Changelog: never edit `CHANGELOG.md` in a PR. Add `changelog.d/<type-N>.md` with one line and no ID; `./scripts/changelog.sh next <feat|fix|docs|chore|perf>` gives the ID (a branch named `<id>-<slug>` reserves it). `compile` files fragments under `## Unreleased` as Added (feat), Fixed (fix) or Changed (the rest). CI runs `check`, rejects a PR that touches `CHANGELOG.md` unless the branch starts with `release`, and runs `bash tests/changelog_test.sh`.
 - Release: native builds on macOS arm64 (macos-14) + Linux x86_64 (ubuntu-latest). Triggered by `v*` tags
 - Homebrew: `devwhodevs/homebrew-tap` — formula builds from source tarball. Depends on `cmake` + `rust`.
 

@@ -18,6 +18,21 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Changelog fragments
+        run: ./scripts/changelog.sh check
+      - name: CHANGELOG.md is not edited in PRs
+        if: matrix.os == 'ubuntu-latest' && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release')
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if git diff --name-only "origin/$BASE_REF...HEAD" | grep -qx CHANGELOG.md; then
+            echo "CHANGELOG.md is edited at release only; add changelog.d/<type-N>.md instead" >&2
+            exit 1
+          fi
+      - name: Changelog script tests
+        run: bash tests/changelog_test.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
