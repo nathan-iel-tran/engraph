@@ -1,0 +1,31 @@
+{
+  "land_allow": [
+    "src/*",
+    "examples/*",
+    "assets/*",
+    "tests/*",
+    "CHANGELOG.md",
+    "README.md"
+  ],
+  "owner_only": [
+    "CLAUDE.md",
+    "AGENTS.md",
+    "CONTRIBUTING.md",
+    ".claude/*",
+    "openspec/config.yaml",
+    "skills/*",
+    "src/http.rs",
+    "src/http/*",
+    "src/openapi.rs",
+    "src/serve.rs",
+    "src/serve/*",
+    "src/config.rs",
+    "src/main.rs",
+    "src/obsidian.rs",
+    "src/onboarding.rs",
+    "src/llm.rs",
+    "src/writer.rs",
+    "tests/review_policy.rs",
+    ".github/workflows/release.yml"
+  ]
+}
