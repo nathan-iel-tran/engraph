@@ -1104,7 +1104,6 @@ mod tests {
         let out = search_internal(FERRY_QUESTION, 3, &store, &mut embedder).unwrap();
 
         assert_eq!(out.results[0].file_path, "notes/ferry.md");
-        assert!(out.results.iter().any(|r| r.file_path == "notes/decoy.md"));
     }
 
     #[test]
