@@ -80,17 +80,7 @@ pub fn walk_vault(
         let rel = entry_path.strip_prefix(path).unwrap_or(entry_path);
         let rel_str = rel.to_string_lossy();
 
-        let excluded = exclude.iter().any(|pattern| {
-            // Support simple prefix/contains matching for directory patterns like ".obsidian/"
-            if pattern.ends_with('/') {
-                let dir_name = pattern.trim_end_matches('/');
-                rel_str.split('/').any(|component| component == dir_name)
-            } else {
-                rel_str.contains(pattern.as_str())
-            }
-        });
-
-        if excluded {
+        if is_path_excluded(&rel_str, exclude) {
             continue;
         }
 
@@ -99,6 +89,23 @@ pub fn walk_vault(
 
     files.sort();
     Ok(files)
+}
+
+/// Whether a vault-relative path (`/` separated) matches any exclude pattern.
+///
+/// A pattern ending in `/` matches when its components appear as consecutive
+/// whole components of the path, at any depth. Other patterns match as substrings.
+pub fn is_path_excluded(rel_path: &str, exclude: &[String]) -> bool {
+    let components: Vec<&str> = rel_path.split('/').collect();
+    exclude.iter().any(|pattern| {
+        if !pattern.ends_with('/') {
+            return rel_path.contains(pattern.as_str());
+        }
+        let wanted: Vec<&str> = pattern.trim_end_matches('/').split('/').collect();
+        components
+            .windows(wanted.len())
+            .any(|window| window == wanted.as_slice())
+    })
 }
 
 /// Compute the SHA-256 hash of a file's contents, returned as a hex string.
@@ -790,6 +797,56 @@ mod tests {
         let files = walk_vault(root, &[".obsidian/".to_string()], true).unwrap();
         assert_eq!(files.len(), 1, "expected 1 file, got {:?}", files);
         assert!(files[0].ends_with("note.md"));
+    }
+
+    #[test]
+    fn test_walk_excludes_nested_folder_pattern() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        write_file(root, "team/notes.md", "# Keep");
+        write_file(root, "team/archive/old.md", "# Drop");
+        write_file(root, "team/archive/deep/older.md", "# Drop");
+        write_file(root, "team/archive2/x.md", "# Keep");
+        write_file(root, "myteam/archive/x.md", "# Keep");
+        write_file(root, "archive/x.md", "# Keep");
+
+        let files = walk_vault(root, &["team/archive/".to_string()], true).unwrap();
+        let rels: Vec<String> = files
+            .iter()
+            .map(|f| f.strip_prefix(root).unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            rels,
+            vec![
+                "archive/x.md",
+                "myteam/archive/x.md",
+                "team/archive2/x.md",
+                "team/notes.md"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_is_path_excluded() {
+        let ex = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        let single = ex(&[".obsidian/"]);
+        assert!(is_path_excluded(".obsidian/a.md", &single));
+        assert!(is_path_excluded("x/.obsidian/a.md", &single));
+        assert!(is_path_excluded("x/.obsidian", &single));
+        assert!(!is_path_excluded("x/.obsidian2/a.md", &single));
+
+        let nested = ex(&["team/archive/"]);
+        assert!(is_path_excluded("team/archive/a.md", &nested));
+        assert!(is_path_excluded("org/team/archive/sub/a.md", &nested));
+        assert!(!is_path_excluded("team/archive2/a.md", &nested));
+        assert!(!is_path_excluded("myteam/archive/a.md", &nested));
+        assert!(!is_path_excluded("team/x/archive/a.md", &nested));
+        assert!(!is_path_excluded("a.md", &nested));
+
+        let substring = ex(&["draft"]);
+        assert!(is_path_excluded("notes/my-draft.md", &substring));
+        assert!(!is_path_excluded("notes/final.md", &substring));
     }
 
     #[test]

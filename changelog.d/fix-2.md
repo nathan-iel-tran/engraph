@@ -1,0 +1,1 @@
+**Natural-language search recall** — the keyword lane now matches any word of a question instead of the exact phrase, the heuristic orchestrator no longer adds one query variant per word (single-word vectors let tiny chunks outrank real matches), and nested folder excludes such as `team/archive/` are honoured by both the indexer and the watcher.

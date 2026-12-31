@@ -178,7 +178,7 @@ pub fn search_with_intelligence(
         // FTS lane
         let fts_raw = config
             .store
-            .fts_search(expanded_query, top_n * 3)
+            .fts_search_any(expanded_query, top_n * 3)
             .unwrap_or_default();
 
         let mut fts_by_file: HashMap<String, RankedResult> = HashMap::new();
@@ -965,12 +965,153 @@ mod tests {
         };
 
         let query = "synthetic planning notes about quarterly budget review meetings";
-        let expansions = llm::heuristic_orchestrate(query).expansions;
-        assert!(expansions.len() > 5);
+        let mut orchestrator = FixedExpansions(vec![
+            query.to_string(),
+            "quarterly budget".to_string(),
+            "planning notes".to_string(),
+            "review meetings".to_string(),
+            "synthetic".to_string(),
+            "budget review".to_string(),
+        ]);
+        let mut config = SearchConfig {
+            orchestrator: Some(&mut orchestrator),
+            reranker: None,
+            store: &store,
+            rerank_candidates: 30,
+        };
 
-        search_internal(query, 5, &store, &mut embedder).unwrap();
+        search_with_intelligence(query, 5, &mut embedder, &mut config).unwrap();
 
         assert_eq!(embedder.inference_calls, 1);
+    }
+
+    struct FixedExpansions(Vec<String>);
+
+    impl OrchestratorModel for FixedExpansions {
+        fn orchestrate(&mut self, _query: &str) -> Result<llm::OrchestrationResult> {
+            Ok(llm::OrchestrationResult {
+                intent: llm::QueryIntent::Exploratory,
+                expansions: self.0.clone(),
+                date_range: None,
+            })
+        }
+    }
+
+    const DIM: usize = 256;
+
+    fn unit(components: &[(usize, f32)]) -> Vec<f32> {
+        let mut v = vec![0.0; DIM];
+        for &(i, x) in components {
+            v[i] = x;
+        }
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        v.iter().map(|x| x / norm).collect()
+    }
+
+    struct WordVsQuestionEmbedder;
+
+    impl WordVsQuestionEmbedder {
+        fn vector(text: &str) -> Vec<f32> {
+            if text.split_whitespace().count() > 1 {
+                unit(&[(0, 1.0)])
+            } else {
+                unit(&[(2, 1.0)])
+            }
+        }
+    }
+
+    impl EmbedModel for WordVsQuestionEmbedder {
+        fn embed_batch(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            Ok(texts.iter().map(|t| Self::vector(t)).collect())
+        }
+
+        fn token_count(&self, text: &str) -> anyhow::Result<usize> {
+            Ok(text.len() / 4 + 1)
+        }
+
+        fn dim(&self) -> usize {
+            DIM
+        }
+    }
+
+    fn add_chunk(store: &Store, path: &str, text: &str, vector: &[f32], vector_id: u64) -> i64 {
+        let file_id = store
+            .insert_file(
+                path,
+                "h",
+                100,
+                &[],
+                &crate::docid::generate_docid(path),
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .insert_chunk_with_vector(file_id, "", text, vector_id, 8, vector)
+            .unwrap();
+        store.insert_vec(vector_id, vector).unwrap();
+        store.insert_fts_chunk(file_id, 0, text).unwrap();
+        file_id
+    }
+
+    #[test]
+    fn test_tiny_decoy_chunk_does_not_outrank_note_with_most_question_words() {
+        let store = Store::open_memory().unwrap();
+        let note = "The harbour ferry timetable changes in winter. The lighthouse tour boat follows the same timetable.";
+        add_chunk(
+            &store,
+            "notes/ferry.md",
+            note,
+            &unit(&[(0, 1.0), (1, 1.0)]),
+            1,
+        );
+        add_chunk(&store, "notes/decoy.md", "ferry", &unit(&[(2, 1.0)]), 2);
+        add_chunk(
+            &store,
+            "notes/other.md",
+            "Tomato seedlings need warm soil",
+            &unit(&[(5, 1.0)]),
+            3,
+        );
+
+        let mut embedder = WordVsQuestionEmbedder;
+        let out = search_internal(
+            "where is the harbour ferry timetable for the lighthouse tour",
+            3,
+            &store,
+            &mut embedder,
+        )
+        .unwrap();
+
+        assert_eq!(out.results[0].file_path, "notes/ferry.md");
+    }
+
+    #[test]
+    fn test_search_odd_queries_return_ok() {
+        let store = Store::open_memory().unwrap();
+        add_chunk(
+            &store,
+            "notes/a.md",
+            "harbour ferry timetable",
+            &unit(&[(0, 1.0)]),
+            1,
+        );
+        let mut embedder = WordVsQuestionEmbedder;
+        for q in [
+            "",
+            "   ",
+            "!!! ???",
+            "say \"harbour",
+            "harbour AND ferry NEAR timetable",
+            "harb* -ferry",
+            "日本語 テキスト 検索",
+        ] {
+            assert!(
+                search_internal(q, 5, &store, &mut embedder).is_ok(),
+                "query {:?} failed",
+                q
+            );
+        }
     }
 
     #[test]
@@ -1002,8 +1143,20 @@ mod tests {
         }
 
         let mut probe = Probe(&mut embedder, &mut seen);
-        search_internal("budget Budget budget", 5, &store, &mut probe).unwrap();
-        assert_eq!(seen, vec![3]);
+        let mut orchestrator = FixedExpansions(vec![
+            "budget review".to_string(),
+            "Budget review".to_string(),
+            "budget review ".to_string(),
+            "budget review".to_string(),
+        ]);
+        let mut config = SearchConfig {
+            orchestrator: Some(&mut orchestrator),
+            reranker: None,
+            store: &store,
+            rerank_candidates: 30,
+        };
+        search_with_intelligence("budget review", 5, &mut probe, &mut config).unwrap();
+        assert_eq!(seen, vec![2]);
     }
 
     struct ShortEmbedder(crate::llm::MockLlm);
