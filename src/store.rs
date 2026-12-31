@@ -959,7 +959,34 @@ impl Store {
         // so FTS5 treats hyphens etc. as literal characters.
         let escaped = query.replace('"', "\"\"");
         let fts_query = format!("\"{}\"", escaped);
+        self.fts_match(&fts_query, limit)
+    }
 
+    /// Search the FTS5 index for chunks containing any word of the query,
+    /// ranked by BM25. Words are separated by whitespace, NUL and any of
+    /// `, ; / \ | ( ) [ ] { }`. Each word is matched as its own quoted string,
+    /// so a hyphenated token such as a ticket ID stays one unit and FTS5
+    /// operators in the query are treated as plain text.
+    pub fn fts_search_any(&self, query: &str, limit: usize) -> Result<Vec<FtsResult>> {
+        let fts_query = query
+            .split(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '\0' | ',' | ';' | '/' | '\\' | '|' | '(' | ')' | '[' | ']' | '{' | '}'
+                    )
+            })
+            .filter(|word| !word.is_empty())
+            .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        if fts_query.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.fts_match(&fts_query, limit)
+    }
+
+    fn fts_match(&self, fts_query: &str, limit: usize) -> Result<Vec<FtsResult>> {
         let mut stmt = self.conn.prepare(
             "SELECT file_id, chunk_seq, bm25(chunks_fts) as score,
                     snippet(chunks_fts, 0, '<b>', '</b>', '...', 64)

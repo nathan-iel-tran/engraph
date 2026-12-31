@@ -1061,24 +1061,9 @@ pub fn heuristic_orchestrate(query: &str) -> OrchestrationResult {
         };
     }
 
-    // Default: exploratory with word splitting for multi-word queries
-    let words: Vec<&str> = trimmed.split_whitespace().collect();
-    let mut expansions = vec![trimmed.to_string()];
-    if words.len() > 2 {
-        let stopwords = [
-            "how", "does", "the", "a", "an", "is", "are", "was", "to", "in", "on", "for", "with",
-            "what", "when", "where",
-        ];
-        for word in &words {
-            if word.len() > 2 && !stopwords.contains(&word.to_lowercase().as_str()) {
-                expansions.push(word.to_string());
-            }
-        }
-    }
-
     OrchestrationResult {
         intent: QueryIntent::Exploratory,
-        expansions,
+        expansions: vec![trimmed.to_string()],
         date_range: None,
     }
 }
@@ -1659,12 +1644,7 @@ mod tests {
     fn test_heuristic_orchestrate_multi_word() {
         let result = heuristic_orchestrate("how does auth work");
         assert_eq!(result.intent, QueryIntent::Exploratory);
-        assert!(
-            result
-                .expansions
-                .contains(&"how does auth work".to_string())
-        );
-        assert!(result.expansions.len() > 1);
+        assert_eq!(result.expansions, vec!["how does auth work"]);
     }
 
     #[test]
