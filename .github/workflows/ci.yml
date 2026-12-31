@@ -9,6 +9,9 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+
 jobs:
   check:
     strategy:
@@ -35,7 +38,7 @@ jobs:
         run: bash tests/changelog_test.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: ${{ matrix.os == 'ubuntu-latest' && 'rustfmt, clippy' || '' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: cmake version
         run: cmake --version
@@ -43,5 +46,5 @@ jobs:
         run: cargo fmt --check
       - if: matrix.os == 'ubuntu-latest'
         run: cargo clippy -- -D warnings
-      - run: cargo test --lib
       - run: cargo test --tests --no-run
+      - run: cargo test --lib
