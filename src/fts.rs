@@ -224,6 +224,46 @@ mod tests {
     }
 
     #[test]
+    fn test_fts_any_splits_words_on_punctuation_separators() {
+        let store = setup_store();
+        let ferry = add_chunk(&store, "notes/ferry.md", "ferry sails at noon");
+        add_chunk(&store, "notes/other.md", "Gardening tips for tomatoes");
+
+        for sep in [
+            ",", ";", "/", "\\", "|", "(", ")", "[", "]", "{", "}", ", ", " / ", "\0",
+        ] {
+            let query = format!("harbour{sep}ferry");
+            let results = store.fts_search_any(&query, 10).unwrap();
+            assert_eq!(results.len(), 1, "separator {sep:?}");
+            assert_eq!(results[0].file_id, ferry, "separator {sep:?}");
+        }
+    }
+
+    #[test]
+    fn test_fts_any_stop_word_only_question_matches() {
+        let store = setup_store();
+        let id = add_chunk(
+            &store,
+            "notes/a.md",
+            "it is what it is at the end of the day",
+        );
+        add_chunk(&store, "notes/other.md", "Gardening tips for tomatoes");
+
+        let results = store.fts_search_any("what is the", 10).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].file_id, id);
+    }
+
+    #[test]
+    fn test_fts_any_doubles_embedded_quotes() {
+        let store = setup_store();
+        let id = add_chunk(&store, "notes/q.md", "he said harbour closed early");
+        let results = store.fts_search_any("said \"harbour", 10).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].file_id, id);
+    }
+
+    #[test]
     fn test_fts_any_odd_queries_return_ok() {
         let store = setup_store();
         add_chunk(

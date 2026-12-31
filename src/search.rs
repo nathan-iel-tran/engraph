@@ -1060,36 +1060,119 @@ mod tests {
         file_id
     }
 
-    #[test]
-    fn test_tiny_decoy_chunk_does_not_outrank_note_with_most_question_words() {
+    const FERRY_NOTE: &str = "The harbour ferry timetable changes in winter. The lighthouse tour boat follows the same timetable.";
+    const FERRY_QUESTION: &str = "where is the harbour ferry timetable for the lighthouse tour";
+
+    fn has_lane(out: &SearchOutput, path: &str, lane: &str) -> bool {
+        out.fused
+            .iter()
+            .filter(|f| f.file_path == path)
+            .any(|f| f.lane_contributions.iter().any(|c| c.lane_name == lane))
+    }
+
+    fn ferry_store() -> Store {
         let store = Store::open_memory().unwrap();
-        let note = "The harbour ferry timetable changes in winter. The lighthouse tour boat follows the same timetable.";
         add_chunk(
             &store,
             "notes/ferry.md",
-            note,
+            FERRY_NOTE,
             &unit(&[(0, 1.0), (1, 1.0)]),
             1,
         );
         add_chunk(&store, "notes/decoy.md", "ferry", &unit(&[(2, 1.0)]), 2);
+        for (i, (path, text)) in [
+            (
+                "notes/parking.md",
+                "Harbour parking permits and mooring fees",
+            ),
+            ("notes/bus.md", "Bus timetable"),
+            ("notes/opening.md", "Lighthouse opening hours"),
+            ("notes/guides.md", "Tour guide training schedule"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            add_chunk(&store, path, text, &unit(&[(10 + i, 1.0)]), 10 + i as u64);
+        }
+        store
+    }
+
+    #[test]
+    fn test_tiny_decoy_chunk_does_not_outrank_note_with_most_question_words() {
+        let store = ferry_store();
+        let mut embedder = WordVsQuestionEmbedder;
+        let out = search_internal(FERRY_QUESTION, 3, &store, &mut embedder).unwrap();
+
+        assert_eq!(out.results[0].file_path, "notes/ferry.md");
+        assert!(out.results.iter().any(|r| r.file_path == "notes/decoy.md"));
+    }
+
+    #[test]
+    fn test_question_words_spread_through_note_reach_keyword_lane() {
+        let store = ferry_store();
+        let mut embedder = WordVsQuestionEmbedder;
+        let out = search_internal(FERRY_QUESTION, 3, &store, &mut embedder).unwrap();
+
+        assert!(has_lane(&out, "notes/ferry.md", "fts"));
+        assert!(has_lane(&out, "notes/ferry.md", "semantic"));
+    }
+
+    #[test]
+    fn test_stop_word_only_question_reaches_keyword_lane() {
+        let store = Store::open_memory().unwrap();
         add_chunk(
             &store,
-            "notes/other.md",
-            "Tomato seedlings need warm soil",
-            &unit(&[(5, 1.0)]),
-            3,
+            "notes/a.md",
+            "it is what it is at the end of the day",
+            &unit(&[(0, 1.0)]),
+            1,
         );
-
         let mut embedder = WordVsQuestionEmbedder;
-        let out = search_internal(
-            "where is the harbour ferry timetable for the lighthouse tour",
-            3,
-            &store,
-            &mut embedder,
-        )
+        let out = search_internal("what is the", 5, &store, &mut embedder).unwrap();
+
+        assert!(has_lane(&out, "notes/a.md", "fts"));
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_keyword_lane_failure_still_returns_semantic_results_and_is_logged() {
+        let store = ferry_store();
+        store.conn().execute_batch("DROP TABLE chunks_fts").unwrap();
+        let mut embedder = WordVsQuestionEmbedder;
+
+        let log = LogBuffer::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, || {
+            search_internal(FERRY_QUESTION, 3, &store, &mut embedder)
+        })
         .unwrap();
 
         assert_eq!(out.results[0].file_path, "notes/ferry.md");
+        assert!(has_lane(&out, "notes/ferry.md", "semantic"));
+        assert!(
+            !out.fused
+                .iter()
+                .any(|f| has_lane(&out, &f.file_path, "fts"))
+        );
+        let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("keyword lane failed"), "log was {logged:?}");
     }
 
     struct NulRejectingEmbedder;
@@ -1124,6 +1207,7 @@ mod tests {
         let mut embedder = NulRejectingEmbedder;
         let out = search_internal("harbour\0ferry", 5, &store, &mut embedder).unwrap();
         assert_eq!(out.results[0].file_path, "notes/a.md");
+        assert!(has_lane(&out, "notes/a.md", "fts"));
     }
 
     #[test]
@@ -1137,20 +1221,21 @@ mod tests {
             1,
         );
         let mut embedder = WordVsQuestionEmbedder;
-        for q in [
-            "",
-            "   ",
-            "!!! ???",
-            "say \"harbour",
+        let keyword_hits = [
             "harbour AND ferry NEAR timetable",
+            "say \"harbour",
             "harb* -ferry",
-            "日本語 テキスト 検索",
-        ] {
-            assert!(
-                search_internal(q, 5, &store, &mut embedder).is_ok(),
-                "query {:?} failed",
-                q
-            );
+            "NEAR(harbour ferry, 2)",
+        ];
+        for q in keyword_hits {
+            let out = search_internal(q, 5, &store, &mut embedder)
+                .unwrap_or_else(|e| panic!("query {q:?} failed: {e:#}"));
+            assert!(has_lane(&out, "notes/a.md", "fts"), "query {q:?}");
+        }
+        for q in ["", "   ", "!!! ???", "日本語 テキスト 検索"] {
+            let out = search_internal(q, 5, &store, &mut embedder)
+                .unwrap_or_else(|e| panic!("query {q:?} failed: {e:#}"));
+            assert!(!has_lane(&out, "notes/a.md", "fts"), "query {q:?}");
         }
     }
 

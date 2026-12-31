@@ -963,12 +963,19 @@ impl Store {
     }
 
     /// Search the FTS5 index for chunks containing any word of the query,
-    /// ranked by BM25. Each whitespace-separated word is matched as its own
-    /// quoted string, so a hyphenated token such as a ticket ID stays one unit
-    /// and FTS5 operators in the query are treated as plain text.
+    /// ranked by BM25. Words are separated by whitespace, NUL and any of
+    /// `, ; / \ | ( ) [ ] { }`. Each word is matched as its own quoted string,
+    /// so a hyphenated token such as a ticket ID stays one unit and FTS5
+    /// operators in the query are treated as plain text.
     pub fn fts_search_any(&self, query: &str, limit: usize) -> Result<Vec<FtsResult>> {
         let fts_query = query
-            .split(|c: char| c.is_whitespace() || c == '\0')
+            .split(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '\0' | ',' | ';' | '/' | '\\' | '|' | '(' | ')' | '[' | ']' | '{' | '}'
+                    )
+            })
             .filter(|word| !word.is_empty())
             .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
             .collect::<Vec<_>>()
