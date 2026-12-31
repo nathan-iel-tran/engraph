@@ -1473,7 +1473,6 @@ impl Store {
         crate::vecstore::init_vec_table(&self.conn, new_dim)?;
         self.conn.execute("DELETE FROM chunks", [])?;
         self.conn.execute("DELETE FROM chunks_fts", [])?;
-        self.conn.execute("DELETE FROM folder_centroids", [])?;
         Ok(())
     }
 
@@ -1982,37 +1981,25 @@ impl Store {
         let file = self
             .get_file(path)?
             .ok_or_else(|| anyhow::anyhow!("file not found: {}", path))?;
-        self.purge_file(&file)
-    }
+        let file_id = file.id;
 
-    /// Remove every row that belongs to `file`: vectors, FTS chunks, edges,
-    /// unresolved links, and the file record (CASCADE handles `chunks`).
-    /// The single removal path for deleted and newly excluded files.
-    pub fn purge_file(&self, file: &FileRecord) -> Result<()> {
-        for vid in self.get_vector_ids_for_file(file.id)? {
-            self.delete_vec(vid)?;
-        }
-        self.delete_fts_chunks_for_file(file.id)?;
-        self.delete_edges_for_file(file.id)?;
-        self.clear_unresolved_links_for_file(&file.path)?;
-        self.delete_file(file.id)
-    }
+        // 1. Collect chunk vector_ids
+        let vector_ids = self.get_vector_ids_for_file(file_id)?;
 
-    /// Delete every folder centroid whose folder holds no indexed file.
-    pub fn prune_empty_folder_centroids(&self) -> Result<()> {
-        let paths: Vec<String> = self.get_all_files()?.into_iter().map(|f| f.path).collect();
-        for (folder, _) in self.get_folder_centroids()? {
-            let prefix = format!("{folder}/");
-            let occupied = paths.iter().any(|p| {
-                p == &folder || p.starts_with(&prefix) || (folder.is_empty() && !p.contains('/'))
-            });
-            if !occupied {
-                self.conn.execute(
-                    "DELETE FROM folder_centroids WHERE folder = ?1",
-                    params![folder],
-                )?;
-            }
+        // 2. Delete from chunks_vec (virtual table — no CASCADE)
+        for vid in &vector_ids {
+            self.delete_vec(*vid)?;
         }
+
+        // 3. Delete from chunks_fts (virtual table — no CASCADE)
+        self.delete_fts_chunks_for_file(file_id)?;
+
+        // 4. Delete from edges (both directions)
+        self.delete_edges_for_file(file_id)?;
+
+        // 5. Delete from files (CASCADE handles chunks table)
+        self.delete_file(file_id)?;
+
         Ok(())
     }
 

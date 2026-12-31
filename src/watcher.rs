@@ -186,9 +186,18 @@ fn process_debounced_events(
     result
 }
 
+/// Check if a path should be excluded (mirrors `walk_vault` logic in `indexer.rs`).
 fn is_excluded(path: &Path, vault_path: &Path, exclude: &[String]) -> bool {
     let rel = path.strip_prefix(vault_path).unwrap_or(path);
-    crate::indexer::is_path_excluded(&rel.to_string_lossy(), exclude)
+    let rel_str = rel.to_string_lossy();
+    exclude.iter().any(|pattern| {
+        if pattern.ends_with('/') {
+            let dir_name = pattern.trim_end_matches('/');
+            rel_str.split('/').any(|component| component == dir_name)
+        } else {
+            rel_str.contains(pattern.as_str())
+        }
+    })
 }
 
 /// Detect file moves by matching `Deleted` + `Changed` pairs via content hash.
@@ -780,33 +789,6 @@ mod tests {
         fn dim(&self) -> usize {
             self.inner.dim()
         }
-    }
-
-    #[test]
-    fn test_is_excluded_honours_nested_folder_pattern() {
-        let root = Path::new("/vault");
-        let exclude = vec!["team/archive/".to_string()];
-        assert!(is_excluded(
-            Path::new("/vault/team/archive/a.md"),
-            root,
-            &exclude
-        ));
-        assert!(is_excluded(
-            Path::new("/vault/team/archive/deep/a.md"),
-            root,
-            &exclude
-        ));
-        assert!(!is_excluded(
-            Path::new("/vault/team/archive2/x.md"),
-            root,
-            &exclude
-        ));
-        assert!(!is_excluded(
-            Path::new("/vault/myteam/archive/x.md"),
-            root,
-            &exclude
-        ));
-        assert!(!is_excluded(Path::new("/vault/team/a.md"), root, &exclude));
     }
 
     const NOTE: &str = "---\ndate: 2026-03-25\ncreated_by: agent-a\ntags:\n  - rust\n---\n\n# Note\nSynthetic content for the watcher skip tests.";

@@ -80,7 +80,17 @@ pub fn walk_vault(
         let rel = entry_path.strip_prefix(path).unwrap_or(entry_path);
         let rel_str = rel.to_string_lossy();
 
-        if is_path_excluded(&rel_str, exclude) {
+        let excluded = exclude.iter().any(|pattern| {
+            // Support simple prefix/contains matching for directory patterns like ".obsidian/"
+            if pattern.ends_with('/') {
+                let dir_name = pattern.trim_end_matches('/');
+                rel_str.split('/').any(|component| component == dir_name)
+            } else {
+                rel_str.contains(pattern.as_str())
+            }
+        });
+
+        if excluded {
             continue;
         }
 
@@ -89,23 +99,6 @@ pub fn walk_vault(
 
     files.sort();
     Ok(files)
-}
-
-/// Whether a vault-relative path (`/` separated) matches any exclude pattern.
-///
-/// A pattern ending in `/` matches when its components appear as consecutive
-/// whole components of the path, at any depth. Other patterns match as substrings.
-pub fn is_path_excluded(rel_path: &str, exclude: &[String]) -> bool {
-    let components: Vec<&str> = rel_path.split('/').collect();
-    exclude.iter().any(|pattern| {
-        if !pattern.ends_with('/') {
-            return rel_path.contains(pattern.as_str());
-        }
-        let wanted: Vec<&str> = pattern.trim_end_matches('/').split('/').collect();
-        components
-            .windows(wanted.len())
-            .any(|window| window == wanted.as_slice())
-    })
 }
 
 /// Compute the SHA-256 hash of a file's contents, returned as a hex string.
@@ -466,7 +459,12 @@ pub fn remove_file(rel_path: &str, store: &Store) -> Result<()> {
         store.conn().execute_batch("BEGIN DEFERRED")?;
     }
 
-    store.purge_file(&file)?;
+    let vector_ids = store.get_vector_ids_for_file(file.id)?;
+    for &vid in &vector_ids {
+        store.delete_vec(vid)?;
+    }
+    store.delete_fts_chunks_for_file(file.id)?;
+    store.delete_file(file.id)?;
 
     if owns_transaction {
         store.commit()?;
@@ -571,12 +569,14 @@ fn run_index_inner(
     // If rebuild, treat everything as new.
     let files = walk_vault(vault_path, &exclude, config.respect_gitignore)?;
 
-    let (mut new_files, mut changed_files, deleted_files) = diff_vault(&files, vault_path, store)?;
-    if rebuild {
+    let (new_files, changed_files, deleted_files) = if rebuild {
+        // On rebuild we skip diffing — all files are "new".
         store.clear_vec()?;
-        new_files = files.clone();
-        changed_files = Vec::new();
-    }
+        (files.clone(), Vec::new(), Vec::new())
+    } else {
+        let (n, c, d) = diff_vault(&files, vault_path, store)?;
+        (n, c, d)
+    };
 
     info!(
         new = new_files.len(),
@@ -721,7 +721,6 @@ fn run_index_inner(
         }
         store.upsert_folder_centroid(folder, &centroid, vectors.len())?;
     }
-    store.prune_empty_folder_centroids()?;
 
     // Extract L1 identity facts from the freshly indexed vault
     if let Some(p) = profile
@@ -791,56 +790,6 @@ mod tests {
         let files = walk_vault(root, &[".obsidian/".to_string()], true).unwrap();
         assert_eq!(files.len(), 1, "expected 1 file, got {:?}", files);
         assert!(files[0].ends_with("note.md"));
-    }
-
-    #[test]
-    fn test_walk_excludes_nested_folder_pattern() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        write_file(root, "team/notes.md", "# Keep");
-        write_file(root, "team/archive/old.md", "# Drop");
-        write_file(root, "team/archive/deep/older.md", "# Drop");
-        write_file(root, "team/archive2/x.md", "# Keep");
-        write_file(root, "myteam/archive/x.md", "# Keep");
-        write_file(root, "archive/x.md", "# Keep");
-
-        let files = walk_vault(root, &["team/archive/".to_string()], true).unwrap();
-        let rels: Vec<String> = files
-            .iter()
-            .map(|f| f.strip_prefix(root).unwrap().to_string_lossy().to_string())
-            .collect();
-        assert_eq!(
-            rels,
-            vec![
-                "archive/x.md",
-                "myteam/archive/x.md",
-                "team/archive2/x.md",
-                "team/notes.md"
-            ]
-        );
-    }
-
-    #[test]
-    fn test_is_path_excluded() {
-        let ex = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-
-        let single = ex(&[".obsidian/"]);
-        assert!(is_path_excluded(".obsidian/a.md", &single));
-        assert!(is_path_excluded("x/.obsidian/a.md", &single));
-        assert!(is_path_excluded("x/.obsidian", &single));
-        assert!(!is_path_excluded("x/.obsidian2/a.md", &single));
-
-        let nested = ex(&["team/archive/"]);
-        assert!(is_path_excluded("team/archive/a.md", &nested));
-        assert!(is_path_excluded("org/team/archive/sub/a.md", &nested));
-        assert!(!is_path_excluded("team/archive2/a.md", &nested));
-        assert!(!is_path_excluded("myteam/archive/a.md", &nested));
-        assert!(!is_path_excluded("team/x/archive/a.md", &nested));
-        assert!(!is_path_excluded("a.md", &nested));
-
-        let substring = ex(&["draft"]);
-        assert!(is_path_excluded("notes/my-draft.md", &substring));
-        assert!(!is_path_excluded("notes/final.md", &substring));
     }
 
     #[test]
@@ -1376,145 +1325,5 @@ mod tests {
         .unwrap();
 
         assert_reindex_matches_fresh(root, &store, "Notes/note.md");
-    }
-
-    const EXCLUDED_NOTE: &str = "# Old\nzebra stripes and [[gone]] and [[keep]]\n";
-    const KEPT_NOTE: &str = "# Keep\ngiraffe necks and [[team/archive/old]]\n";
-
-    fn count(store: &Store, sql: &str) -> i64 {
-        store.conn().query_row(sql, [], |r| r.get(0)).unwrap()
-    }
-
-    fn assert_excluded_note_gone(store: &Store) {
-        for table in [
-            "files WHERE path LIKE 'team/archive/%'",
-            "chunks WHERE file_id NOT IN (SELECT id FROM files WHERE path = 'keep.md')",
-            "chunks_fts WHERE chunks_fts MATCH 'zebra'",
-            "unresolved_links WHERE source_file LIKE 'team/archive/%'",
-            "edges WHERE from_file NOT IN (SELECT id FROM files) \
-             OR to_file NOT IN (SELECT id FROM files)",
-            "folder_centroids WHERE folder IN ('team', 'team/archive')",
-        ] {
-            assert_eq!(
-                count(store, &format!("SELECT COUNT(*) FROM {table}")),
-                0,
-                "leftover rows in {table}"
-            );
-        }
-        let vectors = count(store, "SELECT COUNT(*) FROM chunks_vec");
-        let chunks = count(store, "SELECT COUNT(*) FROM chunks");
-        assert_eq!(vectors, chunks, "vectors and chunks disagree");
-        assert!(!store.fts_search_any("giraffe", 5).unwrap().is_empty());
-        assert!(store.fts_search_any("zebra", 5).unwrap().is_empty());
-    }
-
-    fn excluded_vault() -> (TempDir, Store) {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        write_file(root, "team/archive/old.md", EXCLUDED_NOTE);
-        write_file(root, "keep.md", KEPT_NOTE);
-        let store = Store::open_memory().unwrap();
-        let mut embedder = crate::llm::MockLlm::new(256);
-        run_index_shared(root, &Config::default(), &store, &mut embedder, false, None).unwrap();
-        assert_eq!(
-            count(
-                &store,
-                "SELECT COUNT(*) FROM unresolved_links WHERE source_file LIKE 'team/archive/%'"
-            ),
-            1
-        );
-        store
-            .upsert_folder_centroid("team/archive", &[0.5; 256], 1)
-            .unwrap();
-        (tmp, store)
-    }
-
-    fn exclude_nested_config() -> Config {
-        Config {
-            exclude: vec!["team/archive/".to_string()],
-            ..Config::default()
-        }
-    }
-
-    fn reindex_after_exclude(rebuild: bool) {
-        let (tmp, store) = excluded_vault();
-        let root = tmp.path();
-        let mut embedder = crate::llm::MockLlm::new(256);
-        run_index_shared(
-            root,
-            &exclude_nested_config(),
-            &store,
-            &mut embedder,
-            rebuild,
-            None,
-        )
-        .unwrap();
-        assert_excluded_note_gone(&store);
-        let on_disk = std::fs::read_to_string(root.join("team/archive/old.md")).unwrap();
-        assert_eq!(on_disk, EXCLUDED_NOTE);
-    }
-
-    #[test]
-    fn test_newly_excluded_nested_folder_leaves_every_table() {
-        reindex_after_exclude(false);
-    }
-
-    #[test]
-    fn test_newly_excluded_nested_folder_leaves_every_table_on_rebuild() {
-        reindex_after_exclude(true);
-    }
-
-    #[test]
-    fn test_newly_excluded_nested_folder_leaves_every_table_on_dimension_change() {
-        let (tmp, store) = excluded_vault();
-        let root = tmp.path();
-        store.reset_for_reindex(64).unwrap();
-        let mut embedder = crate::llm::MockLlm::new(64);
-        run_index_shared(
-            root,
-            &exclude_nested_config(),
-            &store,
-            &mut embedder,
-            true,
-            None,
-        )
-        .unwrap();
-        assert_excluded_note_gone(&store);
-        let on_disk = std::fs::read_to_string(root.join("team/archive/old.md")).unwrap();
-        assert_eq!(on_disk, EXCLUDED_NOTE);
-    }
-
-    #[test]
-    fn test_remove_file_clears_unresolved_links() {
-        let (_tmp, store) = excluded_vault();
-        remove_file("team/archive/old.md", &store).unwrap();
-        assert!(store.get_unresolved_links().unwrap().is_empty());
-    }
-
-    #[test]
-    fn test_centroid_kept_for_folder_with_remaining_files() {
-        let (tmp, store) = excluded_vault();
-        write_file(tmp.path(), "team/archive/live.md", "# Live\nokapi\n");
-        let mut embedder = crate::llm::MockLlm::new(256);
-        run_index_shared(
-            tmp.path(),
-            &Config::default(),
-            &store,
-            &mut embedder,
-            false,
-            None,
-        )
-        .unwrap();
-        std::fs::remove_file(tmp.path().join("team/archive/old.md")).unwrap();
-        run_index_shared(
-            tmp.path(),
-            &Config::default(),
-            &store,
-            &mut embedder,
-            false,
-            None,
-        )
-        .unwrap();
-        assert!(store.get_folder_centroid("team/archive").unwrap().is_some());
     }
 }

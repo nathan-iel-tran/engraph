@@ -86,6 +86,9 @@ pub fn search_with_intelligence(
     embedder: &mut impl EmbedModel,
     config: &mut SearchConfig<'_>,
 ) -> Result<SearchOutput> {
+    let query = query.replace('\0', " ");
+    let query = query.as_str();
+
     // --- Step 1: Orchestrate (with LLM cache when orchestrator is present) ---
     let orchestration = match &mut config.orchestrator {
         Some(orch) => {
@@ -1087,6 +1090,40 @@ mod tests {
         .unwrap();
 
         assert_eq!(out.results[0].file_path, "notes/ferry.md");
+    }
+
+    struct NulRejectingEmbedder;
+
+    impl EmbedModel for NulRejectingEmbedder {
+        fn embed_batch(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            if texts.iter().any(|t| t.contains('\0')) {
+                anyhow::bail!("embedder rejects NUL");
+            }
+            Ok(texts.iter().map(|_| unit(&[(0, 1.0)])).collect())
+        }
+
+        fn token_count(&self, text: &str) -> anyhow::Result<usize> {
+            Ok(text.len() / 4 + 1)
+        }
+
+        fn dim(&self) -> usize {
+            DIM
+        }
+    }
+
+    #[test]
+    fn test_nul_in_query_becomes_space_before_embedding() {
+        let store = Store::open_memory().unwrap();
+        add_chunk(
+            &store,
+            "notes/a.md",
+            "harbour ferry timetable",
+            &unit(&[(0, 1.0)]),
+            1,
+        );
+        let mut embedder = NulRejectingEmbedder;
+        let out = search_internal("harbour\0ferry", 5, &store, &mut embedder).unwrap();
+        assert_eq!(out.results[0].file_path, "notes/a.md");
     }
 
     #[test]
