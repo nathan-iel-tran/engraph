@@ -256,6 +256,9 @@ mod tests {
             "日本語 テキスト 検索",
             "café über naïve",
             "emoji \u{1F6A2} ferry",
+            "\0",
+            "harbour\0ferry",
+            "\0\"harbour",
         ];
         for q in odd {
             assert!(store.fts_search_any(q, 10).is_ok(), "query {:?} failed", q);
@@ -266,5 +269,7 @@ mod tests {
             store.fts_search_any("harbour AND ferry", 10).unwrap().len(),
             1
         );
+        assert!(store.fts_search_any("\0", 10).unwrap().is_empty());
+        assert_eq!(store.fts_search_any("harbour\0zzz", 10).unwrap().len(), 1);
     }
 }

@@ -176,10 +176,13 @@ pub fn search_with_intelligence(
         all_semantic.extend(sem_by_file.into_values());
 
         // FTS lane
-        let fts_raw = config
-            .store
-            .fts_search_any(expanded_query, top_n * 3)
-            .unwrap_or_default();
+        let fts_raw = match config.store.fts_search_any(expanded_query, top_n * 3) {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!("keyword lane failed: {e:#}");
+                Vec::new()
+            }
+        };
 
         let mut fts_by_file: HashMap<String, RankedResult> = HashMap::new();
         for fr in fts_raw {

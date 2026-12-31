@@ -598,7 +598,9 @@ Optional config at `~/.engraph/config.toml`:
 ```toml
 vault_path = "~/Documents/MyVault"
 top_n = 10
-exclude = [".obsidian/", "node_modules/", ".git/"]
+exclude = [".obsidian/", "node_modules/", ".git/", "team/archive/"]
+# A trailing slash excludes a folder; "team/archive/" also matches it at any depth.
+# Write patterns without a leading "./" or "/".
 
 # Enable LLM-powered intelligence (query expansion + reranking)
 intelligence = true

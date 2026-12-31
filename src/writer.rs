@@ -1626,14 +1626,7 @@ pub fn verify_index_integrity(store: &Store, vault_path: &Path) -> Result<usize>
     for file in &all_files {
         let full_path = vault_path.join(&file.path);
         if !full_path.exists() {
-            // Clean up orphan: vectors, FTS, edges, file record
-            let vids = store.get_vector_ids_for_file(file.id)?;
-            for vid in &vids {
-                store.delete_vec(*vid)?;
-            }
-            store.delete_fts_chunks_for_file(file.id)?;
-            store.delete_edges_for_file(file.id)?;
-            store.delete_file(file.id)?;
+            store.purge_file(file)?;
             orphans += 1;
         }
     }
