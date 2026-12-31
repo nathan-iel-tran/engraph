@@ -1092,7 +1092,14 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            add_chunk(&store, path, text, &unit(&[(10 + i, 1.0)]), 10 + i as u64);
+            let toward_single_words = 3.0 + i as f32 * 0.1;
+            add_chunk(
+                &store,
+                path,
+                text,
+                &unit(&[(2, toward_single_words), (10 + i, 1.0)]),
+                10 + i as u64,
+            );
         }
         store
     }
