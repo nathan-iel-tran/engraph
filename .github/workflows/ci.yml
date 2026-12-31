@@ -36,9 +36,15 @@ jobs:
           fi
       - name: Changelog script tests
         run: bash tests/changelog_test.sh
-      - uses: dtolnay/rust-toolchain@stable
+      - if: matrix.os == 'ubuntu-latest'
+        uses: dtolnay/rust-toolchain@stable
         with:
-          components: ${{ matrix.os == 'ubuntu-latest' && 'rustfmt, clippy' || '' }}
+          components: rustfmt, clippy
+      - name: Toolchain version
+        if: matrix.os != 'ubuntu-latest'
+        run: |
+          rustc --version
+          cargo --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: cmake version
         run: cmake --version
